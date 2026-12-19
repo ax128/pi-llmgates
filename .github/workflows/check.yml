@@ -45,9 +45,17 @@ jobs:
           tar -xzf "${{ steps.pack.outputs.tgz }}" -C "$smoke_dir" --strip-components=1
           (
             cd "$smoke_dir"
-            npm install --omit=dev --ignore-scripts --no-audit --no-fund \
+            npm install --omit=dev --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+            peer_root="$RUNNER_TEMP/pi-package-peers"
+            mkdir -p "$peer_root"
+            npm init --yes --prefix "$peer_root" >/dev/null
+            npm install --prefix "$peer_root" --ignore-scripts --no-audit --no-fund \
               "@earendil-works/pi-coding-agent@0.81.1" \
               "@earendil-works/pi-ai@0.81.1"
+            rm -rf node_modules/@earendil-works/pi-coding-agent node_modules/@earendil-works/pi-ai
+            mkdir -p node_modules/@earendil-works
+            ln -s "$peer_root/node_modules/@earendil-works/pi-coding-agent" node_modules/@earendil-works/pi-coding-agent
+            ln -s "$peer_root/node_modules/@earendil-works/pi-ai" node_modules/@earendil-works/pi-ai
           )
           echo "dir=$smoke_dir" >> "$GITHUB_OUTPUT"
       - run: npm run package:smoke -- "${{ steps.unpack-smoke.outputs.dir }}"
