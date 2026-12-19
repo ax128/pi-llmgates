@@ -367,8 +367,6 @@ export function mapCompatModelsPayload(
 			stats.unsupportedGeneration += 1;
 			continue;
 		}
-		seen.add(id);
-
 		const maxTokens =
 			positiveNumber(upstream.max_output_tokens) ??
 			positiveNumber(upstream.max_tokens) ??
@@ -400,6 +398,7 @@ export function mapCompatModelsPayload(
 			stats.overlongName += 1;
 			continue;
 		}
+		seen.add(id);
 		const model: GatewayCompatModel = {
 			id,
 			name: displayName,
