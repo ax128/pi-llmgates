@@ -229,6 +229,7 @@ pi install npm:@llmgates_api/pi-llmgates-provider   # 装回 registry 版；§3 
 - [ ] 同一目录开两个 pi 交替提交，两边的条目最终都在同一个文件里（跨进程锁）
 - [ ] `settings.json` 里设 `autocompleteMaxVisible: 12` 时，装上扩展后补全下拉仍是 12 条
 - [ ] 输入框始终在：`/reload`、`/new`、`/resume`、`/tree` 之后编辑器都还能正常输入
+- [ ] 1 MiB 原始历史文件、超长单条、超过 100 条或约 800 KiB 总量的 fixture 不拖垮启动；`/input-history status` 标出不完整/不可读，且下一条输入不会自动覆盖原文件
 
 **恢复上次使用的模型与思考档位（`restoreLastModel`）**
 
@@ -293,6 +294,7 @@ loopback）返回与请求**不同系列**的模型；方案与覆盖边界见
 
 - [ ] 非 HTTPS 远程网关被拒绝（若涉及 URL 校验）
 - [ ] 超时 / abort 行为（若涉及 `http.ts`）
+- [ ] 推理网络边界按 README 的降级口径验收：扩展只固定传入 10 分钟总超时/`maxRetries=0`；在声明 Pi 范围内不把 idle、SSE 字节、redirect=0 说成扩展层已实现
 
 ### 4.3 Agent 代理测试时
 

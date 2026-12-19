@@ -160,6 +160,45 @@ describe("compat instance provider", () => {
 		}
 	});
 
+	it("resolves cache hydration without replacing a published catalog with an empty cache", async () => {
+		const { agentDir, cleanup } = withTempAgentDir();
+		try {
+			const provider = createCompatProvider({
+				agentDir,
+				instance: INSTANCE,
+				initialModels: [model("already-published")],
+			});
+			const hydration = provider.hydrationReady();
+			await provider.refreshModels!({
+				credential: credential("key", INSTANCE.baseUrl),
+				store: createMemoryStore(),
+				allowNetwork: false,
+			});
+			expect(await hydration).toEqual({ status: "ready" });
+			expect(provider.getModels().map((item) => item.id)).toEqual(["already-published"]);
+		} finally {
+			cleanup();
+		}
+	});
+
+	it("reports cache read failure through the hydration barrier", async () => {
+		const { agentDir, cleanup } = withTempAgentDir();
+		try {
+			const provider = createCompatProvider({ agentDir, instance: INSTANCE });
+			const hydration = provider.hydrationReady();
+			const store = createMemoryStore();
+			store.read = async () => { throw new Error("cache unavailable"); };
+			await provider.refreshModels!({
+				credential: credential("key", INSTANCE.baseUrl),
+				store,
+				allowNetwork: false,
+			});
+			expect(await hydration).toMatchObject({ status: "unavailable", reason: "cache unavailable" });
+		} finally {
+			cleanup();
+		}
+	});
+
 	it("retries blank URL and key, validates query-free /models, and preserves the literal Bearer key", async () => {
 		process.env.LLMGATES_PRICING_AUTO_UPDATE = "0";
 		let requestUrl = "";

@@ -19,13 +19,8 @@ jobs:
       - run: npm ci
       - run: npm run check
 
-  compat:
+  artifact-smoke:
     runs-on: ubuntu-latest
-    continue-on-error: ${{ matrix.pi == 'latest' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        pi: ["1.6.1", "latest"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -33,6 +28,31 @@ jobs:
           node-version: "22.19"
           cache: npm
       - run: npm ci
-      - run: npm install --no-save "@earendil-works/pi-coding-agent@${{ matrix.pi }}" "@earendil-works/pi-ai@${{ matrix.pi }}"
+      - run: npm run compat:check
+      - run: npm run build
+      - run: npm install --no-save --package-lock=false "@earendil-works/pi-coding-agent@0.81.1" "@earendil-works/pi-ai@0.81.1"
+      - id: pack
+        run: echo "tgz=$(npm pack --ignore-scripts --pack-destination \"$RUNNER_TEMP\" | tail -n 1)" >> "$GITHUB_OUTPUT"
+      - run: bash ./scripts/assert-tarball.sh "${{ steps.pack.outputs.tgz }}"
+      - run: npm run package:smoke -- "${{ steps.pack.outputs.tgz }}"
+
+  compat:
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.pi == 'latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        pi: ["0.81.0", "0.81.1", "0.86.0", "1.2.0", "1.5.0", "1.6.1", "latest"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.19"
+          cache: npm
+      - run: npm ci
+      - run: npm install --no-save --package-lock=false "@earendil-works/pi-coding-agent@${{ matrix.pi }}" "@earendil-works/pi-ai@${{ matrix.pi }}"
+      - run: npm run compat:check
       - run: npm run typecheck:extensions
-      - run: npx vitest run
+      - run: npx vitest run test/compat-provider.test.ts test/compat-catalog.test.ts test/compat-lifecycle.test.ts test/last-model.test.ts test/http.test.ts
+      - if: ${{ matrix.pi == 'latest' && failure() }}
+        run: echo "latest compatibility canary failed; required matrix remains green, investigate the canary output above" >> "$GITHUB_STEP_SUMMARY"

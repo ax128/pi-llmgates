@@ -15,9 +15,11 @@ import {
 import {
 	atomicWriteJson,
 	envFlag,
+	LOCK_OPTIONS,
 	isAbortLikeError,
 	LLMGATES_PRICING_FILE,
 	SECRET_FILE_MODE,
+	withFileLock,
 } from "./util.js";
 
 export const MODEL_PRICING_CACHE_FILE = LLMGATES_PRICING_FILE;
@@ -71,6 +73,10 @@ export const MIN_PLAUSIBLE_LITELLM_ENTRIES = 50;
  * a restart re-probes, and nothing about this reaches `pricing.json`.
  */
 export const PRICING_MISS_RETRY_MS = 60 * 60 * 1000;
+const PRICING_LOCK_OPTIONS = {
+	...LOCK_OPTIONS,
+	retries: { retries: 0 },
+};
 
 export interface CatalogModelRef {
 	id: string;
@@ -91,6 +97,8 @@ export interface ModelPricingFile {
 	overrides?: Record<string, ModelCostRates>;
 	/** Auto-synced LiteLLM input context windows. */
 	contextWindows?: Record<string, number>;
+	/** Unknown top-level fields are retained across automatic syncs. */
+	extra?: Record<string, unknown>;
 }
 
 interface LiteLLMPriceEntry {
@@ -352,9 +360,21 @@ export function readModelPricingFile(agentDir: string): ModelPricingFile | null 
 		return null;
 	}
 
+	const knownKeys = new Set([
+		"_comment",
+		"updatedAt",
+		"lastAutoSyncAt",
+		"rates",
+		"overrides",
+		"contextWindows",
+	]);
+	const extra = Object.fromEntries(
+		Object.entries(obj).filter(([key]) => !knownKeys.has(key)),
+	);
 	const file: ModelPricingFile = {
 		updatedAt: obj.updatedAt,
 		rates: parseRatesObject(obj.rates),
+		...(Object.keys(extra).length > 0 ? { extra } : {}),
 	};
 	if (typeof obj._comment === "string") {
 		file._comment = obj._comment;
@@ -373,7 +393,12 @@ export function readModelPricingFile(agentDir: string): ModelPricingFile | null 
 }
 
 function writeModelPricingFile(agentDir: string, file: ModelPricingFile): void {
-	atomicWriteJson(join(agentDir, MODEL_PRICING_CACHE_FILE), file, { fileMode: SECRET_FILE_MODE });
+	const { extra, ...known } = file;
+	atomicWriteJson(
+		join(agentDir, MODEL_PRICING_CACHE_FILE),
+		{ ...extra, ...known },
+		{ fileMode: SECRET_FILE_MODE },
+	);
 }
 
 export function reloadModelPricingFromDisk(agentDir: string): ModelPricingFile | null {
@@ -707,11 +732,10 @@ export async function syncModelPricingCache(
 		return existing;
 	}
 
-	// Keep existing values as base so hand-edited and off-catalog entries survive refresh.
-	const nextRates = Object.assign(
-		Object.create(null) as Record<string, ModelCostRates>,
-		existing.rates,
-	);
+	// Keep fetched updates separate from the initial disk snapshot. The final
+	// write re-reads under a file lock so edits made while the network was pending
+	// become the merge base instead of being overwritten by this stale snapshot.
+	const syncedRates = Object.create(null) as Record<string, ModelCostRates>;
 	// Every successful fetch re-checks the WHOLE catalog, not just the gaps. The
 	// round already paid for the table, and `lastAutoSyncAt` is advanced below —
 	// so resolving only the missing refs is what let a permanently-absent id (a
@@ -725,43 +749,60 @@ export async function syncModelPricingCache(
 		if (!rates) {
 			continue;
 		}
-		nextRates[pricingCacheKey(ref.id, ref.providerId)] = rates;
+		syncedRates[pricingCacheKey(ref.id, ref.providerId)] = rates;
 	}
 
-	const nextContextWindows = Object.assign(
-		Object.create(null) as Record<string, number>,
-		existing.contextWindows,
-	);
+	const syncedContextWindows = Object.create(null) as Record<string, number>;
 	for (const ref of catalog) {
 		const contextWindow = lookupLiteLLMContextWindow(table, ref.id, ref.providerId);
 		if (contextWindow === undefined) {
 			continue;
 		}
-		nextContextWindows[pricingCacheKey(ref.id, ref.providerId)] = contextWindow;
+		syncedContextWindows[pricingCacheKey(ref.id, ref.providerId)] = contextWindow;
 	}
 
-	const next: ModelPricingFile = {
-		_comment: existing._comment,
-		updatedAt: now(),
-		lastAutoSyncAt: now(),
-		rates: nextRates,
-		contextWindows: nextContextWindows,
-	};
-	if (existing.overrides && Object.keys(existing.overrides).length > 0) {
-		next.overrides = Object.assign(
-			Object.create(null) as Record<string, ModelCostRates>,
-			existing.overrides,
-		);
+	function mergeWithLatestDisk(latest: ModelPricingFile | null): ModelPricingFile {
+		const base = latest ?? { updatedAt: 0, rates: {} };
+		const next: ModelPricingFile = {
+			_comment: base._comment,
+			updatedAt: now(),
+			lastAutoSyncAt: now(),
+			rates: Object.assign(
+				Object.create(null) as Record<string, ModelCostRates>,
+				base.rates,
+				syncedRates,
+			),
+			contextWindows: Object.assign(
+				Object.create(null) as Record<string, number>,
+				base.contextWindows,
+				syncedContextWindows,
+			),
+			...(base.extra ? { extra: { ...base.extra } } : {}),
+		};
+		if (base.overrides && Object.keys(base.overrides).length > 0) {
+			next.overrides = Object.assign(
+				Object.create(null) as Record<string, ModelCostRates>,
+				base.overrides,
+			);
+		}
+		return next;
 	}
 
+	// This is also the best in-memory result if another process changes the file
+	// while the request is in flight and the eventual lock cannot be acquired.
+	let next = mergeWithLatestDisk(existing);
 	try {
-		writeModelPricingFile(agentDir, next);
+		const pricingPath = join(agentDir, MODEL_PRICING_CACHE_FILE);
+		next = await withFileLock(pricingPath, () => {
+			const latest = readModelPricingFile(agentDir);
+			const merged = mergeWithLatestDisk(latest);
+			writeModelPricingFile(agentDir, merged);
+			return merged;
+		}, PRICING_LOCK_OPTIONS);
 		// Commit miss probes only after the matching cache state is durable. Every
 		// refresh re-reads pricing.json first; recording a miss for a result that
 		// failed to persist could make the next refresh short-circuit on the stale
 		// disk file and overwrite freshly resolved in-memory rates for up to an hour.
-		// Fetch/validation failures return above, and write failures land in the
-		// catch below, so no failed round suppresses its successor.
 		for (const ref of catalog) {
 			recordPricingMissProbe(agentDir, "rate", ref, nowMs, !hasCachedRate(next, ref));
 			recordPricingMissProbe(agentDir, "context", ref, nowMs, !hasCachedContextWindow(next, ref));

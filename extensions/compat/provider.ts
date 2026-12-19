@@ -78,6 +78,7 @@ import {
 	decodeCompatRefreshMeta,
 	encodeCompatRefreshMeta,
 	readProviderOAuthCredential,
+	listInstances,
 	RegistryInstanceMismatchError,
 	replaceInstanceIfEqual,
 } from "./storage.js";
@@ -105,6 +106,23 @@ const COMPAT_API_STREAMS: Record<string, ProviderStreams> = {
 
 /** Store validation accepts exactly the apis that have an adapter — no more, no less. */
 const COMPAT_SUPPORTED_APIS = new Set(Object.keys(COMPAT_API_STREAMS));
+/**
+ * The adapter API in the declared Pi range does not expose a fetch hook or an
+ * incremental response budget. These values are the strongest common contract:
+ * modern pi-ai consumes timeoutMs; older versions ignore it and retain SDK behavior.
+ */
+export const INFERENCE_TOTAL_TIMEOUT_MS = 10 * 60 * 1000;
+export const INFERENCE_IDLE_TIMEOUT_MS = 120 * 1000;
+export const INFERENCE_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+export const INFERENCE_MAX_REDIRECTS = 0;
+
+function boundedInferenceOptions<T extends object>(options: T | undefined): T {
+	return {
+		...(options ?? {}),
+		timeoutMs: INFERENCE_TOTAL_TIMEOUT_MS,
+		maxRetries: 0,
+	} as T;
+}
 
 function compatStreamFor(model: Model<Api>): ProviderStreams {
 	const streams = COMPAT_API_STREAMS[model.api];
@@ -155,8 +173,17 @@ export interface CompatProviderOptions {
 	modelAudit?: ModelAuditStreamHook;
 }
 
+export type CompatHydrationStatus = "ready" | "unavailable" | "timeout";
+
+export interface CompatHydrationResult {
+	status: CompatHydrationStatus;
+	reason?: string;
+}
+
 export interface CompatProvider extends Provider {
 	beginSession(reason: string): void;
+	/** Cache-only model hydration, bounded by the registration layer before restore. */
+	hydrationReady(): Promise<CompatHydrationResult>;
 	startInitialPricingSync(): void;
 	shutdown(): Promise<void>;
 	startBackgroundRefresh(options?: { force?: boolean }): Promise<void>;
@@ -492,6 +519,26 @@ export function createCompatProvider(
 	let shutDown = false;
 	let commitChain: Promise<void> = Promise.resolve();
 	const activeTasks = new Set<Promise<unknown>>();
+	let hydrationTask: Promise<CompatHydrationResult> | undefined;
+	let hydrationEpoch = 0;
+	let hydrationResult: CompatHydrationResult | undefined;
+	let resolveHydration!: (result: CompatHydrationResult) => void;
+	let hydrationBarrier = new Promise<CompatHydrationResult>((resolve) => {
+		resolveHydration = resolve;
+	});
+	function settleHydration(result: CompatHydrationResult): void {
+		if (hydrationResult) return;
+		hydrationResult = result;
+		resolveHydration(result);
+	}
+	function resetHydration(): void {
+		hydrationEpoch += 1;
+		hydrationTask = undefined;
+		hydrationResult = undefined;
+		hydrationBarrier = new Promise<CompatHydrationResult>((resolve) => {
+			resolveHydration = resolve;
+		});
+	}
 	let provider!: CompatProvider;
 	const instanceLoginUi = () => compatInstanceLoginUi(currentInstance.name);
 
@@ -580,6 +627,26 @@ export function createCompatProvider(
 		return { apiKey: credential.access, baseUrl: meta.baseUrl };
 	}
 
+	function registryStillMatchesPersistedInstance(): boolean {
+		try {
+			const current = listInstances(agentDir).find(
+				(instance) => instance.id.toLowerCase() === providerId.toLowerCase(),
+			);
+			if (!current) return true;
+			return (
+				current.name === persistedInstance.name &&
+				current.scheme === persistedInstance.scheme &&
+				current.baseUrl === persistedInstance.baseUrl
+			);
+		} catch (error) {
+			logWarn(
+				providerId,
+				`Unable to verify registry ownership before cache hydration; keeping the previous catalog: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			return false;
+		}
+	}
+
 	function connectionStillMatches(expected: CompatConnection): boolean {
 		return (
 			!lastConnection ||
@@ -630,6 +697,7 @@ export function createCompatProvider(
 	}
 
 	patchCachedModels(models, currentInstance.baseUrl);
+	if (publishedCatalog) settleHydration({ status: "ready" });
 
 	type RegistryPersistOutcome = "ok" | "stale" | "failed";
 
@@ -822,8 +890,8 @@ export function createCompatProvider(
 	): void {
 		if (!entry || !Array.isArray(entry.models)) return;
 		if (entry.models.length === 0) {
-			setModels([]);
-			lastCheckedAt = undefined;
+			// An empty cache is not evidence that the current in-memory catalog is
+			// invalid. Keep a catalog already published by login/network refresh.
 			return;
 		}
 		const valid = entry.models
@@ -840,6 +908,49 @@ export function createCompatProvider(
 		) {
 			lastCheckedAt = entry.checkedAt;
 		}
+	}
+
+	async function hydrateCacheOnly(
+		store: CatalogStore,
+		connection: CompatConnection,
+	): Promise<void> {
+		if (hydrationResult || hydrationTask) {
+			await hydrationTask;
+			return;
+		}
+		const requestIdAtStart = latestRequestId;
+		const epoch = hydrationEpoch;
+		hydrationTask = (async (): Promise<CompatHydrationResult> => {
+			try {
+				const stored = await store.read();
+				const canPublish =
+					scopedStore === store &&
+					!modelsAheadOfStore &&
+					latestRequestId === requestIdAtStart &&
+					connectionStillMatches(connection) &&
+					registryStillMatchesPersistedInstance();
+				if (canPublish) restoreFromStore(stored, connection);
+				const result: CompatHydrationResult = { status: "ready" };
+				if (epoch === hydrationEpoch) settleHydration(result);
+				return result;
+			} catch (error) {
+				const result: CompatHydrationResult = {
+					status: "unavailable",
+					reason: error instanceof Error ? error.message : String(error),
+				};
+				if (epoch !== hydrationEpoch) return result;
+				settleHydration(result);
+				logWarn(
+					providerId,
+					`Initial model cache hydration failed; last-model restore will not guess from this provider: ${result.reason}`,
+				);
+				return result;
+			}
+		})();
+		const task = hydrationTask;
+		if (!task) return;
+		const result = await task;
+		if (hydrationTask === task && result.status !== "ready") hydrationTask = undefined;
 	}
 
 	function catalogIsFresh(): boolean {
@@ -918,7 +1029,15 @@ export function createCompatProvider(
 		const store = catalogStoreFromRefreshContext(context, (message) =>
 			logWarn(providerId, message),
 		);
+		const connectionChangedBeforeHydration = Boolean(
+			lastConnection &&
+				(lastConnection.baseUrl !== connection.baseUrl ||
+					!keysEqual(lastConnection.apiKey, connection.apiKey)),
+		);
+		const hydrationScopeChanged = connectionChangedBeforeHydration;
+		if (hydrationScopeChanged) resetHydration();
 		scopedStore = store;
+		await hydrateCacheOnly(store, connection);
 		const connectionChanged = Boolean(
 			lastConnection &&
 				(lastConnection.baseUrl !== connection.baseUrl ||
@@ -1293,14 +1412,15 @@ export function createCompatProvider(
 		) {
 			const streams = compatStreamFor(model as Model<Api>);
 			const requestModel = modelForInferenceRequest(model as Model<Api>);
+			const boundedOptions = boundedInferenceOptions(streamOptions as Record<string, unknown> | undefined);
 			if (!modelAudit) {
-				return streams.stream(requestModel as never, context, streamOptions as never);
+				return streams.stream(requestModel as never, context, boundedOptions as never);
 			}
 			return modelAudit.observeStream({
 				providerId,
 				model: requestModel,
 				options: streamOptions,
-				start: (observed) => streams.stream(requestModel as never, context, observed as never),
+				start: (observed) => streams.stream(requestModel as never, context, boundedInferenceOptions(observed as Record<string, unknown> | undefined) as never),
 			});
 		},
 		streamSimple(
@@ -1310,18 +1430,20 @@ export function createCompatProvider(
 		) {
 			const streams = compatStreamFor(model);
 			const requestModel = modelForInferenceRequest(model);
+			const boundedOptions = boundedInferenceOptions(streamOptions as Record<string, unknown> | undefined);
 			if (!modelAudit) {
-				return streams.streamSimple(requestModel as never, context, streamOptions as never);
+				return streams.streamSimple(requestModel as never, context, boundedOptions as never);
 			}
 			return modelAudit.observeStream({
 				providerId,
 				model: requestModel,
 				options: streamOptions,
-				start: (observed) => streams.streamSimple(requestModel as never, context, observed as never),
+				start: (observed) => streams.streamSimple(requestModel as never, context, boundedInferenceOptions(observed as Record<string, unknown> | undefined) as never),
 			});
 		},
 		beginSession(_reason: string): void {
 			const restartingAfterShutdown = shutDown;
+			if (!publishedCatalog) resetHydration();
 			sessionController?.abort();
 			generation += 1;
 			sessionController = new AbortController();
@@ -1333,6 +1455,9 @@ export function createCompatProvider(
 				lastConnection = null;
 				lastCheckedAt = undefined;
 			}
+		},
+		hydrationReady(): Promise<CompatHydrationResult> {
+			return hydrationBarrier;
 		},
 		startInitialPricingSync(): void {
 			if (initialPricingStarted || !publishedCatalog) return;

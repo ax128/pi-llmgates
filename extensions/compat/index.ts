@@ -12,6 +12,7 @@ import {
 	createCompatBootstrapProvider,
 	createCompatProvider,
 	type CompatBootstrapResult,
+	type CompatHydrationResult,
 	type CompatProvider,
 	type CompatProviderOptions,
 } from "./provider.js";
@@ -36,6 +37,8 @@ export interface RegisterCompatGatewaysOptions {
 	fetchImpl?: typeof fetch;
 	now?: () => number;
 	createProvider?: (options: CompatProviderOptions) => CompatProvider;
+	/** Optional registry lookup seam; production uses the public model registry when available. */
+	getRegisteredProvider?: (providerId: string) => Provider | undefined;
 	/**
 	 * Test seam for the auth.json watcher; production uses `fs.watch`. Kept off
 	 * the user-facing surface deliberately — the poll interval stays a constant
@@ -48,6 +51,10 @@ export interface RegisterCompatGatewaysOptions {
 
 export interface CompatGatewayRegistration {
 	providers: Map<string, CompatProvider>;
+	/** Whether a saved model belongs to a provider whose cache must hydrate before restore. */
+	requiresHydration(providerId: string): boolean;
+	/** Bounded cache-only hydration result for last-model restore. */
+	waitForHydration(providerId: string): Promise<CompatHydrationResult>;
 	/** The `/login` entry that adds new gateway instances. */
 	bootstrapProvider: Provider;
 	/**
@@ -184,6 +191,34 @@ export function registerCompatGateways(
 	const reservedProviderIds = [...(options.reservedProviderIds ?? [])];
 	const watchImpl = options.watchImpl ?? watch;
 	const createProvider = options.createProvider ?? createCompatProvider;
+	const HYDRATION_TIMEOUT_MS = 1_000;
+	let runtimeRegistry: {
+		getRegisteredNativeProvider?: (providerId: string) => Provider | undefined;
+	} | undefined;
+
+	function registeredProviderLookup(providerId: string): {
+		available: boolean;
+		provider?: Provider;
+	} {
+		if (options.getRegisteredProvider) {
+			return { available: true, provider: options.getRegisteredProvider(providerId) };
+		}
+		// SAFETY: older pi versions do not expose this optional lookup on ExtensionAPI;
+		// the runtime guard below only calls it after checking its function shape.
+		const direct = (pi as ExtensionAPI & {
+			getRegisteredNativeProvider?: (id: string) => Provider | undefined;
+		}).getRegisteredNativeProvider;
+		if (typeof direct === "function") {
+			return { available: true, provider: direct.call(pi, providerId) };
+		}
+		if (runtimeRegistry?.getRegisteredNativeProvider) {
+			return {
+				available: true,
+				provider: runtimeRegistry.getRegisteredNativeProvider(providerId),
+			};
+		}
+		return { available: false };
+	}
 
 	let instances: CompatInstance[];
 	let startupAuth: Record<string, Credential> = {};
@@ -233,6 +268,13 @@ export function registerCompatGateways(
 
 	function registerCurrent(provider: CompatProvider): void {
 		if (providers.get(provider.id) !== provider) return;
+		const current = registeredProviderLookup(provider.id);
+		if (current.available && current.provider && current.provider !== provider) {
+			logWarn(
+				`Skipped registration for ${provider.id}: the runtime registry is owned by another provider; run /reload after resolving the ID conflict.`,
+			);
+			return;
+		}
 		try {
 			pi.registerProvider(provider);
 		} catch (error) {
@@ -240,6 +282,17 @@ export function registerCompatGateways(
 				`Failed to re-register ${provider.id}: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
+	}
+
+	function canRegisterProvider(provider: CompatProvider): boolean {
+		const current = registeredProviderLookup(provider.id);
+		if (current.available && current.provider && current.provider !== provider) {
+			logWarn(
+				`Skipped registration for ${provider.id}: the runtime registry is owned by another provider; run /reload after resolving the ID conflict.`,
+			);
+			return false;
+		}
+		return true;
 	}
 
 	async function retirePreviousProvider(instanceId: string): Promise<void> {
@@ -256,10 +309,21 @@ export function registerCompatGateways(
 		} catch (error) {
 			failures.push(`provider shutdown: ${errorText(error)}`);
 		}
-		try {
-			pi.unregisterProvider(previousProvider.id);
-		} catch (error) {
-			failures.push(`runtime unregister: ${errorText(error)}`);
+		const ownership = registeredProviderLookup(previousProvider.id);
+		if (!ownership.available) {
+			logWarn(
+				`Skipped unregister for ${previousProvider.id}: runtime ownership cannot be queried safely; the local provider was shut down but an unknown registry entry was left untouched.`,
+			);
+		} else if (ownership.provider === previousProvider) {
+			try {
+				pi.unregisterProvider(previousProvider.id);
+			} catch (error) {
+				failures.push(`runtime unregister: ${errorText(error)}`);
+			}
+		} else if (ownership.provider) {
+			logWarn(
+				`Skipped unregister for ${previousProvider.id}: runtime registry is owned by another provider.`,
+			);
 		}
 		if (failures.length > 0) {
 			throw new Error(
@@ -515,11 +579,18 @@ export function registerCompatGateways(
 			if (providers.get(provider.id) === provider) {
 				providers.delete(provider.id);
 			}
-			try {
-				pi.unregisterProvider(provider.id);
-			} catch (error) {
+			const ownership = registeredProviderLookup(provider.id);
+			if (ownership.available && ownership.provider === provider) {
+				try {
+					pi.unregisterProvider(provider.id);
+				} catch (error) {
+					logWarn(
+						`Failed to unregister ${provider.id} during startup rollback: ${errorText(error)}`,
+					);
+				}
+			} else if (!ownership.available) {
 				logWarn(
-					`Failed to unregister ${provider.id} during startup rollback: ${errorText(error)}`,
+					`Skipped startup rollback unregister for ${provider.id}: runtime ownership cannot be queried safely.`,
 				);
 			}
 			void provider.shutdown().catch((error) => {
@@ -566,6 +637,12 @@ export function registerCompatGateways(
 				);
 			}
 			await assertAuthEntryAbsent(agentDir, instance.id);
+			const runtimeOwner = registeredProviderLookup(instance.id);
+			if (runtimeOwner.available && runtimeOwner.provider) {
+				throw new Error(
+					`Provider ID "${instance.id}" is already owned by another runtime provider; choose a different ID or run /reload after resolving the conflict.`,
+				);
+			}
 			await writeProviderOAuthCredential(agentDir, instance.id, credential);
 			try {
 				await addInstance(agentDir, instance);
@@ -589,6 +666,9 @@ export function registerCompatGateways(
 			providers.set(instance.id, provider);
 			provider.beginSession("login");
 			try {
+				if (!canRegisterProvider(provider)) {
+					throw new Error(`Provider ID "${instance.id}" is owned by another runtime provider`);
+				}
 				pi.registerProvider(provider);
 			} catch (error) {
 				if (providers.get(instance.id) === provider)
@@ -703,10 +783,21 @@ export function registerCompatGateways(
 						failures.push(`provider shutdown: ${errorText(error)}`);
 					}
 				}
-				try {
-					pi.unregisterProvider(instance.id);
-				} catch (error) {
-					failures.push(`runtime unregister: ${errorText(error)}`);
+				const ownership = registeredProviderLookup(instance.id);
+				if (!ownership.available) {
+					logWarn(
+						`Skipped unregister for ${instance.id}: runtime ownership cannot be queried safely; persisted credentials and registry cleanup will continue, but an unknown runtime provider was left untouched.`,
+					);
+				} else if (ownership.provider === provider) {
+					try {
+						pi.unregisterProvider(instance.id);
+					} catch (error) {
+						failures.push(`runtime unregister: ${errorText(error)}`);
+					}
+				} else if (ownership.provider) {
+					logWarn(
+						`Skipped unregister for ${instance.id}: runtime registry is owned by another provider.`,
+					);
 				}
 				try {
 					await removeInstance(agentDir, instance.id);
@@ -741,7 +832,8 @@ export function registerCompatGateways(
 		},
 	});
 
-	pi.on("session_start", (event) => {
+	pi.on("session_start", (event, ctx) => {
+		runtimeRegistry = ctx?.modelRegistry;
 		stopped = false;
 		startAuthWatcher();
 		startAuthCleanupPoll();
@@ -783,6 +875,11 @@ export function registerCompatGateways(
 		}
 		const provider = makeProvider(instance);
 		providers.set(instance.id, provider);
+		if (!canRegisterProvider(provider)) {
+			providers.delete(instance.id);
+			void provider.shutdown().catch(() => {});
+			continue;
+		}
 		try {
 			pi.registerProvider(provider);
 			startupRegistered.push(provider);
@@ -803,9 +900,40 @@ export function registerCompatGateways(
 		return result;
 	}
 
+	function findProvider(providerId: string): CompatProvider | undefined {
+		const exact = providers.get(providerId);
+		if (exact) return exact;
+		const lowered = providerId.toLowerCase();
+		return [...providers.entries()].find(([id]) => id.toLowerCase() === lowered)?.[1];
+	}
+
+	function requiresHydration(providerId: string): boolean {
+		return findProvider(providerId) !== undefined;
+	}
+
+	async function waitForHydration(providerId: string): Promise<CompatHydrationResult> {
+		const provider = findProvider(providerId);
+		if (!provider) return { status: "unavailable", reason: "provider-not-registered" };
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timeout = new Promise<CompatHydrationResult>((resolve) => {
+			timer = setTimeout(
+				() => resolve({ status: "timeout", reason: `hydration exceeded ${HYDRATION_TIMEOUT_MS}ms` }),
+				HYDRATION_TIMEOUT_MS,
+			);
+			timer.unref?.();
+		});
+		try {
+			return await Promise.race([provider.hydrationReady(), timeout]);
+		} finally {
+			if (timer) clearTimeout(timer);
+		}
+	}
+
 	return {
 		providers,
 		bootstrapProvider,
+		requiresHydration,
+		waitForHydration,
 		refreshEndpointForeground,
 	};
 }

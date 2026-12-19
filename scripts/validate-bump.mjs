@@ -79,11 +79,15 @@ for (const path of ["README.md", "README.en.md", "docs/npm-package.md"]) {
 }
 
 if (changed.includes("CHANGELOG.md")) {
-	const before = readAt(base, "CHANGELOG.md");
-	const after = readFileSync(join(root, "CHANGELOG.md"), "utf8");
-	const addedHeading = new RegExp(`^##\\s+(?:\\[)?${newVersion.replaceAll(".", "\\.")}(?:\\])?\\b`, "m");
-	if (!addedHeading.test(after) || before === after) {
-		throw new Error("CHANGELOG.md changes must add a heading for the bumped version");
+	const diff = git("diff", "--unified=0", base, head, "--", "CHANGELOG.md");
+	const additions = diff
+		.split("\n")
+		.filter((line) => line.startsWith("+") && !line.startsWith("+++"));
+	const allowedAddition = (line) =>
+		(line.startsWith("+##") && line.includes(newVersion)) ||
+		(line.startsWith("+[") && line.includes(newVersion) && line.includes("]:"));
+	if (additions.length === 0 || additions.some((line) => !allowedAddition(line))) {
+		throw new Error("CHANGELOG.md bump changes may only add the new version heading or its link");
 	}
 }
 

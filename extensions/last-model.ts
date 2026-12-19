@@ -79,6 +79,7 @@ import {
 /** Why a start did or did not end up switching models. Debug output and test surface. */
 export type LastModelOutcome =
 	| "disabled"
+	| "hydration-unavailable"
 	| "not-fresh-start"
 	| "cli-model"
 	| "session-restored"
@@ -218,6 +219,11 @@ export function writeLastModel(agentDir: string, ref: SavedModelRef): void {
 	});
 }
 
+export type LastModelHydrationResult = {
+	status: "ready" | "unavailable" | "timeout";
+	reason?: string;
+};
+
 export interface LastModelRestoreDeps {
 	/** Effective `restoreLastModel` setting, read per start so a config edit needs no reload. */
 	enabled(): boolean;
@@ -231,6 +237,8 @@ export interface LastModelRestoreDeps {
 	setThinkingLevel(level: ThinkingLevel): void;
 	/** True once the session carries a conversation, i.e. pi restored one. */
 	hasSessionEntries(): boolean;
+	/** Wait for a compatible provider's cache-only hydration before lookup. */
+	awaitHydration?: (providerId: string) => Promise<LastModelHydrationResult>;
 	argv: readonly string[];
 }
 
@@ -365,6 +373,10 @@ export async function restoreLastModel(
 
 	const saved = deps.readSavedModel();
 	if (!saved) return skippedRestore("no-saved-model");
+	if (deps.awaitHydration) {
+		const hydration = await deps.awaitHydration(saved.provider);
+		if (hydration.status !== "ready") return skippedRestore("hydration-unavailable");
+	}
 
 	// `--thinking` owns the level for this run, so the record's level is not
 	// applied. Read what the flag actually put in effect BEFORE touching the
@@ -442,7 +454,7 @@ function readPinnedDefaultModel(
 				): {
 					getDefaultProvider(): string | undefined;
 					getDefaultModel(): string | undefined;
-					getDefaultThinkingLevel?(): unknown;
+					getDefaultThinkingLevel?(): string | undefined;
 				};
 			};
 		}
@@ -462,6 +474,9 @@ function readPinnedDefaultModel(
 export function registerLastModelRestore(
 	pi: ExtensionAPI,
 	agentDir: string,
+	options: {
+		awaitHydration?: (providerId: string) => Promise<LastModelHydrationResult>;
+	} = {},
 ): void {
 	// Native pi-subagents hosts set this before loading extensions. Their SDK
 	// model/level selection does not appear in argv, so the CLI guard cannot
@@ -570,6 +585,7 @@ export function registerLastModelRestore(
 				},
 				hasSessionEntries: () =>
 					hasConversationEntries(ctx.sessionManager.getBranch()),
+				awaitHydration: options.awaitHydration,
 				argv: process.argv.slice(2),
 			});
 			logDebug(

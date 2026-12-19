@@ -43,6 +43,8 @@ import {
 	inputHistoryFilePath,
 	MAX_ENTRY_BYTES,
 	MAX_HISTORY_ENTRIES,
+	MAX_HISTORY_FILE_BYTES,
+	MAX_HISTORY_TOTAL_BYTES,
 	persistInputHistoryEntry,
 	readInputHistoryFile,
 	statInputHistory,
@@ -62,7 +64,7 @@ const INPUT_HISTORY_HELP = [
 	"clear   delete the current scope's history file; the in-memory list is rebuilt empty",
 	"Only interactive prompts are stored. pi's own and extension slash commands and !bash never are;",
 	"/skill:, prompt templates and mistyped /xxx do — pi sends the whole line on as a prompt.",
-	`Newest ${MAX_HISTORY_ENTRIES} kept, entries over ${MAX_ENTRY_BYTES / 1024} KiB skipped.`,
+	`Newest ${MAX_HISTORY_ENTRIES} kept, entries over ${MAX_ENTRY_BYTES / 1024} KiB skipped; raw files over ${MAX_HISTORY_FILE_BYTES / 1024} KiB are left untouched.`,
 ].join("\n");
 
 /**
@@ -342,6 +344,8 @@ export function registerInputHistory(pi: ExtensionAPI, agentDir: string): void {
 			return;
 		}
 		try {
+			// SAFETY: the structural factory type is intentionally the exact parameter
+			// type of pi's custom-editor API; the import cannot name pi-tui's private type.
 			ctx.ui.setEditorComponent(factory as unknown as SetEditorComponentArg);
 		} catch (error) {
 			warnOnce(`Input history prefill is unavailable: ${errorSummary(error)}`);
@@ -364,6 +368,8 @@ export function registerInputHistory(pi: ExtensionAPI, agentDir: string): void {
 		try {
 			const current = ctx.ui.getEditorComponent();
 			if (!isOurFactory(current)) return;
+			// SAFETY: INNER_FACTORY is populated only by createHistoryEditorFactory, and
+			// the marker preserves the wrapped custom-editor factory contract.
 			ctx.ui.setEditorComponent(
 				current[INNER_FACTORY] as unknown as SetEditorComponentArg,
 			);
@@ -437,11 +443,16 @@ export function registerInputHistory(pi: ExtensionAPI, agentDir: string): void {
 			`File: ${stat.path}`,
 		];
 		if (stat.unreadable) {
-			lines.push("Stored: file is unreadable and is treated as empty history");
+			lines.push("Stored: file is unreadable or over the raw-size budget; treated as empty and left untouched");
 		} else if (stat.exists) {
 			lines.push(
 				`Stored: ${stat.entryCount}/${MAX_HISTORY_ENTRIES} entries, ${formatBytes(stat.sizeBytes)}`,
 			);
+			if (stat.incomplete) {
+				lines.push(
+					`Stored: incomplete; only the newest entries within ${formatBytes(MAX_HISTORY_TOTAL_BYTES)} are used, and the source file is left untouched`,
+				);
+			}
 		} else {
 			lines.push("Stored: nothing yet");
 		}

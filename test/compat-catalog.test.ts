@@ -4,6 +4,9 @@ import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
 import {
 	DEFAULT_CONTEXT_WINDOW,
 	DEFAULT_MAX_TOKENS,
+	MAX_CATALOG_MODELS,
+	MAX_MODEL_ID_BYTES,
+	MAX_MODEL_NAME_BYTES,
 	UNIVERSAL_THINKING_LEVEL_MAP,
 } from "../extensions/catalog.js";
 import {
@@ -795,6 +798,34 @@ describe("mapCompatModelsPayload member-level tolerance", () => {
 				OPTIONS,
 			),
 		).toThrow(/none of the 2 member/i);
+	});
+
+	it("drops over-budget model fields and preserves good members", () => {
+		const { models, stats } = mapCompatModelsPayload(
+			[
+				{ id: "x".repeat(MAX_MODEL_ID_BYTES + 1) },
+				{ id: "long-name", name: "x".repeat(MAX_MODEL_NAME_BYTES + 1) },
+				{ id: "good" },
+			],
+			OPTIONS,
+		);
+		expect(models.map((model) => model.id)).toEqual(["good"]);
+		expect(stats).toMatchObject({ overlongId: 1, overlongName: 1 });
+	});
+
+	it("rejects a catalog made entirely of over-budget members", () => {
+		expect(() => mapCompatModelsPayload([{ id: "x".repeat(MAX_MODEL_ID_BYTES + 1) }], OPTIONS)).toThrow(
+			/none of the 1 member/i,
+		);
+	});
+
+	it("caps the selectable catalog at the model budget", () => {
+		const { models, stats } = mapCompatModelsPayload(
+			Array.from({ length: MAX_CATALOG_MODELS + 1 }, (_, index) => ({ id: `model-${index}` })),
+			OPTIONS,
+		);
+		expect(models).toHaveLength(MAX_CATALOG_MODELS);
+		expect(stats.modelLimit).toBe(1);
 	});
 
 	it("treats duplicates as routine, not as damage", () => {

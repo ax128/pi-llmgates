@@ -58,7 +58,7 @@ Pick **「LLMGates 网关」** in `/login`, then choose the gateway type and fil
 
 The **0.8.1 pre-release gate** used Node **22.19.0** and installed the unpacked pre-bump `0.8.0` tarball into isolated **pi 0.81.0 / 0.86.0** environments: managed re-login, eight unsuffixed commands, `/reload`, and the 0.86.0 model picker and streaming inference. The 89 loopback turns covered all six GLM thinking levels, cross-vendor alias precedence, three APIs, session restart, and cached-vendor recovery with `compat` removed. This verifies request/cache contracts, **not every real upstream model's capabilities**, and does not extend existing `/model-audit`, subagent / lite, or other feature certification.
 
-This extension uses the **native Provider** API and does **not** support pi 0.80.x.
+This extension uses the **native Provider** API and does **not** support pi 0.80.x. The machine-readable source for the declared range, required CI versions, runtime evidence and source-only checks is [`docs/compatibility-matrix.json`](./docs/compatibility-matrix.json); “runtime-certified” means recorded package/runtime evidence, not certification of every command or every real upstream.
 
 ### npm
 
@@ -218,6 +218,7 @@ Only currency-denominated fields are read (`balance` / `remaining` / `remaining_
 - After `/llmgates remove <id>`, the instance's models disappear immediately; because of pi extension API limits, `/logout` may still briefly list the removed ID until `/reload`.
 - Orphan auth keys in `auth.json` with no matching registry record cannot be handled by `/llmgates remove`; delete the corresponding ID entry from `~/.pi/agent/auth.json` manually.
 - If `~/.pi/agent/llmgates/2api.json` cannot be parsed (a hand-editing mistake, a duplicate instance ID, …), the extension registers **no providers and no gateway commands** — including the 「LLMGates 网关」 entry in `/login` — and pi shows no hint at all. The startup log prints the exact reason (with the file name); fix or delete the file and run `/reload` to recover. (`/input-history` and remembering the last used model and thinking level have nothing to do with gateways and stay available.)
+- Existing provider IDs are not renamed, and auth, catalogs, last-model, overrides or session records are not migrated. When Pi exposes the current registry owner, a same-ID foreign provider is never overwritten or unregistered and a warning is logged; older Pi versions have no public ownership lookup during initial binding, so the extension relies on its reserved-ID validation there and **does not claim full dual-extension conflict certification**.
 
 ## Models and inference endpoints
 
@@ -232,7 +233,7 @@ Only currency-denominated fields are read (`balance` / `remaining` / `remaining_
 | `capability_tags` (vision) or `input_modalities` | `input`: text + image |
 | `provider_id` | Vendor hint for pricing and transport compat |
 
-Models tagged `image_generation` / `image_edit` / `video_*` are not registered (the coding agent cannot drive them) and never show up in `/model`.
+Models tagged `image_generation` / `image_edit` / `video_*` are not registered (the coding agent cannot drive them) and never show up in `/model`. The catalog is also bounded: at most 4096 selectable models, model IDs up to 1 KiB UTF-8 and display names up to 4 KiB; over-budget members are dropped and counted in debug logs. If a response yields no trustworthy model, it cannot replace the previous catalog with an empty one.
 
 The inference endpoint comes from the gateway's own `inference_endpoint` / `web_chat_endpoint`; when the gateway declares nothing (or a value that cannot be recognized) it is `chat_completions`, and it can be overridden per model:
 
@@ -526,7 +527,7 @@ pi's editor already walks through what you typed with ↑↓ (capped at 100 entr
 - **This extension shortens the in-process lifetime of the history.** pi keeps it on an editor instance it builds exactly once per process, so `/reload`, `/new` and `/resume` normally leave it alone. Prefilling requires a fresh editor instance, and pi copies only the draft text — not the history — when it swaps editors, so after those three actions ↑ walks through **what is on disk**: entries that were never persisted (`!bash`, slash commands) are gone. That is the price of cross-process persistence; `LLMGATES_INPUT_HISTORY=0` gets pi's own behaviour back.
 - Several pi processes running in the same scope cannot see each other's in-memory history; they converge on the next start's prefill. The merge on disk is complete (cross-process file lock plus read-modify-write).
 - `/input-history off` and `/input-history clear` **only affect the current pi process**: another pi still running in the same scope recreates the file on its next prompt (with the new entries only).
-- A history file that fails to parse is treated as empty and is overwritten wholesale by the next write. **It is not a backup — do not hand-write anything into it.**
+- The raw history file is checked against a 1 MiB budget before parsing; each entry is capped at 8 KiB, with at most 100 entries and about 800 KiB total. Malformed, oversized, or over-budget files are treated as empty/bounded history, status explains why, and **the source file is never overwritten automatically**; use `/input-history clear` explicitly. **It is not a backup.**
 - The prefill goes through pi's custom-editor API: an extension that calls `setEditorComponent` **after** this one (a vim-mode extension, say) replaces our editor and the **prefill silently stops working** (recording is unaffected). That is inherent to pi's extension API.
 - There is no per-entry delete. A secret that made it to disk can only be removed with `/input-history clear`.
 
@@ -648,7 +649,7 @@ When one of these is **actually in effect** — a recognized value that really o
 - Gateway credentials come only from `/login` (written to pi's `auth.json`), never from environment variables or config files, and keys and URLs are never shared between instances.
 - Remote gateways must use **HTTPS**; HTTP is allowed only for loopback (`localhost`, `127.0.0.0/8`, `::1`, IPv4-mapped loopback). There is no insecure override switch.
 - The wildcard addresses `0.0.0.0` and `::` are **always rejected** (independent of `LLMGATES_BLOCK_PRIVATE_URLS`): they are listen addresses, not connectable destinations. When a gateway listens on `0.0.0.0:8317`, use `http://127.0.0.1:8317/v1` as the base URL.
-- Gateway network calls (`/models`, `/balance`, inference) use a whole-operation timeout, a 5 MiB response body cap, and same-origin manual redirects.
+- `/models` and `/balance` use bounded HTTP: whole-operation timeouts, a 5 MiB response cap and same-origin manual redirects. Inference is delegated to pi-ai adapters; this extension always passes a 10-minute total timeout and `maxRetries=0`, but the declared Pi range has no public fetch hook, so the extension **does not claim** to enforce a uniform 120-second idle budget, 64 MiB cumulative SSE cap or redirect=0 policy. Those details remain the responsibility of the installed pi-ai/SDK version.
 - With `pricingAutoUpdate` enabled, the retail price sync fetches a fixed LiteLLM JSON from `raw.githubusercontent.com` (background, 30s timeout, 8 MiB cap) without blocking the catalog or inference. Disable it via config or `LLMGATES_PRICING_AUTO_UPDATE=0`.
 - TPS / cost tracking preprocesses assistant usage on a background queue; malformed usage is skipped or zeroed, and a failure never affects inference (`LLMGATES_DEBUG=1` records the details).
 - Startup is cache-first; cache-only, offline and freshness-window skips use the routing/thinking metadata straight from the cache. A session start can trigger one background refresh, but there is no periodic refresh timer; a failure warns and keeps the old catalog/cache.

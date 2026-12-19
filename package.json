@@ -34,6 +34,7 @@
     "typecheck:extensions": "tsc -p tsconfig.build.json --noEmit",
     "build": "node ./scripts/build-extension.mjs",
     "package:smoke": "node ./scripts/package-smoke.mjs",
+    "compat:check": "node ./scripts/validate-compat-matrix.mjs",
     "check": "npm run typecheck && npm run test",
     "prepack": "npm run build",
     "gate": "bash ./scripts/pre-publish-gate.sh",

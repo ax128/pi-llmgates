@@ -79,6 +79,7 @@ function fakeProviderFactory() {
 			beginSession: vi.fn(),
 			startInitialPricingSync: vi.fn(),
 			startBackgroundRefresh: vi.fn(async () => gate),
+			hydrationReady: vi.fn(async () => ({ status: "ready" }) as const),
 			refreshEndpointForeground: vi.fn(async () => ({ status: "not-ready" }) as const),
 			shutdown: vi.fn(async () => {}),
 			getInternalState: () => ({ providerId: options.instance.id, modelCount: 1, generation: 0, hasPending: false }),
@@ -117,6 +118,9 @@ function createPi(options: { failProviderId?: string } = {}) {
 			unregistered.push(id);
 			const index = registered.findIndex((provider) => provider.id === id);
 			if (index !== -1) registered.splice(index, 1);
+		},
+		getRegisteredNativeProvider(id: string) {
+			return registered.find((provider) => provider.id === id);
 		},
 		registerCommand() {},
 	} as unknown as ExtensionAPI;
@@ -194,6 +198,26 @@ describe("compat lifecycle", () => {
 			);
 			expect(registration.providers.has(instance.id)).toBe(false);
 			expect(pi.unregistered).toEqual([instance.id]);
+		} finally {
+			cleanup();
+		}
+	});
+
+	it("does not unregister a foreign provider that replaced the local registry entry", async () => {
+		const { agentDir, cleanup } = withTempAgentDir();
+		const pi = createPi();
+		const instance = INSTANCES[0]!;
+		try {
+			seedStartup(agentDir, [instance]);
+			const registration = registerCompatGateways(pi.pi, agentDir);
+			const local = registration.providers.get(instance.id)!;
+			const index = pi.registered.findIndex((provider) => provider.id === instance.id);
+			const foreign = { ...local, name: "foreign-owner" } as Provider;
+			pi.registered[index] = foreign;
+			await pi.emit("session_start", { reason: "start" });
+			await deleteProviderAuthEntry(agentDir, instance.id);
+			await vi.waitFor(() => expect(listInstances(agentDir)).toEqual([]), { timeout: 5_000 });
+			expect(pi.unregistered).not.toContain(instance.id);
 		} finally {
 			cleanup();
 		}

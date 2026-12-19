@@ -4,6 +4,9 @@ import {
 	buildInputModalities,
 	DEFAULT_CONTEXT_WINDOW,
 	DEFAULT_MAX_TOKENS,
+	MAX_CATALOG_MODELS,
+	MAX_MODEL_ID_BYTES,
+	MAX_MODEL_NAME_BYTES,
 	inferenceBaseUrlForApi,
 	isPiSelectableModel,
 	parseGatewayModelsPayload,
@@ -285,6 +288,9 @@ export interface CatalogMappingStats {
 	invalidId: number;
 	duplicateId: number;
 	unsupportedGeneration: number;
+	modelLimit: number;
+	overlongId: number;
+	overlongName: number;
 }
 
 export interface MappedCompatCatalog {
@@ -321,14 +327,25 @@ export function mapCompatModelsPayload(
 		invalidId: 0,
 		duplicateId: 0,
 		unsupportedGeneration: 0,
+		modelLimit: 0,
+		overlongId: 0,
+		overlongName: 0,
 	};
 
 	for (const upstream of parsed.models as CompatGatewayModel[]) {
+		if (models.length >= MAX_CATALOG_MODELS) {
+			stats.modelLimit += 1;
+			continue;
+		}
 		// Control chars only: trimming would rewrite the id pi sends upstream and
 		// would orphan any override keyed on the original.
 		const id = stripControlChars(typeof upstream.id === "string" ? upstream.id : "");
 		if (!id.trim()) {
 			stats.invalidId += 1;
+			continue;
+		}
+		if (Buffer.byteLength(id, "utf8") > MAX_MODEL_ID_BYTES) {
+			stats.overlongId += 1;
 			continue;
 		}
 		// Collected before the duplicate and generation filters so the existing
@@ -379,6 +396,10 @@ export function mapCompatModelsPayload(
 					(typeof upstream.name === "string" && upstream.name.trim()) ||
 					id,
 			).trim() || id;
+		if (Buffer.byteLength(displayName, "utf8") > MAX_MODEL_NAME_BYTES) {
+			stats.overlongName += 1;
+			continue;
+		}
 		const model: GatewayCompatModel = {
 			id,
 			name: displayName,
@@ -402,14 +423,16 @@ export function mapCompatModelsPayload(
 		);
 	}
 
-	const invalidMembers = stats.skippedNonObject + stats.invalidId;
+	const invalidMembers =
+		stats.skippedNonObject + stats.invalidId + stats.modelLimit + stats.overlongId + stats.overlongName;
 	if (invalidMembers > 0) {
 		// One line per payload, counts only — never the remote member contents or
 		// the ids themselves. Duplicates and generation models stay silent: those
 		// are routine gateway shapes, not signs of a damaged response.
 		debugLog(
 			`Gateway catalog for ${options.providerId}: skipped ${invalidMembers} invalid member(s) ` +
-				`of ${stats.sourceCount} (${stats.skippedNonObject} not an object, ${stats.invalidId} unusable id).`,
+				`of ${stats.sourceCount} (${stats.skippedNonObject} not an object, ${stats.invalidId} unusable id, ` +
+				`${stats.overlongId} overlong id, ${stats.overlongName} overlong name, ${stats.modelLimit} over model limit).`,
 		);
 	}
 	// A non-empty payload that maps to nothing BECAUSE its members were invalid is
@@ -424,7 +447,8 @@ export function mapCompatModelsPayload(
 	if (stats.sourceCount > 0 && models.length === 0 && invalidMembers > 0) {
 		throw new Error(
 			`Invalid models catalog: none of the ${stats.sourceCount} member(s) yielded a usable model ` +
-				`(${stats.skippedNonObject} not an object, ${stats.invalidId} unusable id)`,
+				`(${stats.skippedNonObject} not an object, ${stats.invalidId} unusable id, ` +
+				`${stats.overlongId} overlong id, ${stats.overlongName} overlong name, ${stats.modelLimit} over model limit)`,
 		);
 	}
 

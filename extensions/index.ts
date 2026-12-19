@@ -14,7 +14,10 @@ import {
 } from "./endpoint.js";
 import { registerEndpointSettingCommand } from "./endpoint-setting.js";
 import { registerInputHistory } from "./input-history.js";
-import { registerLastModelRestore } from "./last-model.js";
+import {
+	registerLastModelRestore,
+	type LastModelHydrationResult,
+} from "./last-model.js";
 import { registerCatalogReloadCommand } from "./llmgates-reload.js";
 import {
 	registerCompatGateways,
@@ -64,16 +67,21 @@ export default function (pi: ExtensionAPI): void {
 
 	/**
 	 * Guarded on its own for the same reason: restoring the last used model and
-	 * thinking level is independent of both the gateways and the editor, so neither
-	 * a broken 2api.json nor a failed editor hook may take it down.
+	 * thinking level is independent of both the gateways and the editor. The
+	 * actual registration happens after compat so its session_start handler can
+	 * await the provider cache-only hydration barrier.
 	 */
-	try {
-		registerLastModelRestore(pi, agentDir);
-	} catch (error) {
-		logWarn(
-			`Last model restore registration failed: ${error instanceof Error ? error.message : String(error)}`,
-		);
-	}
+	const registerLastModel = (
+		awaitHydration?: (providerId: string) => Promise<LastModelHydrationResult>,
+	): void => {
+		try {
+			registerLastModelRestore(pi, agentDir, { awaitHydration });
+		} catch (error) {
+			logWarn(
+				`Last model restore registration failed: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	};
 
 	/**
 	 * Upstream response model audit (`/model-audit`). Its command and root
@@ -110,8 +118,15 @@ export default function (pi: ExtensionAPI): void {
 			`${error instanceof Error ? error.message : String(error)}. ` +
 				"No gateway and no gateway command was registered; fix the reported problem and run /reload.",
 		);
+		registerLastModel();
 		return;
 	}
+
+	registerLastModel((providerId) =>
+		compat.requiresHydration(providerId)
+			? compat.waitForHydration(providerId)
+			: Promise.resolve({ status: "ready" }),
+	);
 
 	registerEndpointCommand(pi, agentDir, compat);
 	registerEndpointSettingCommand(pi, agentDir, compat);

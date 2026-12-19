@@ -56,7 +56,7 @@ pi
 
 **0.8.1 发布前门禁**在 Node **22.19.0** 上将升版本前的 `0.8.0` tarball 解包目录分别安装到隔离的 **pi 0.81.0 / 0.86.0**：实测登录重配、八个命令原名注册、`/reload`、0.86.0 的模型选择与流式推理；89 轮 loopback 请求覆盖 GLM 六档思考、跨厂商别名优先级、三种 API、会话重启，以及清除 `compat` 后依靠缓存 vendor 提示恢复。只验证请求与缓存契约，**不认证真实上游的全型号能力**，也不扩展 `/model-audit`、子代理 / lite 或其他功能的既有认证范围。
 
-本扩展使用 **native Provider** API，**不支持 pi 0.80.x**。
+本扩展使用 **native Provider** API，**不支持 pi 0.80.x**。支持声明、required CI 版本、已运行认证版本与仅源码核对版本的机器可读来源是 [`docs/compatibility-matrix.json`](./docs/compatibility-matrix.json)；“runtime-certified”只表示记录过安装包/运行时证据，不代表每个命令或每个真实上游都认证。
 
 ### npm
 
@@ -216,6 +216,7 @@ pi
 - `/llmgates remove <id>` 后该实例的模型会立即消失；受 Pi 扩展 API 限制，`/logout` 仍可能短暂列出已删除的 ID，执行 `/reload` 后会完成清理。
 - 若 `auth.json` 中存在没有对应 registry 记录的孤儿 auth key，`/llmgates remove` 无法处理，须手动删除 `~/.pi/agent/auth.json` 中对应 ID 的条目。
 - 若 `~/.pi/agent/llmgates/2api.json` 无法解析（手工编辑出错、重复实例 ID 等），扩展**不注册任何 provider 与网关命令**——包括 `/login` 里的「LLMGates 网关」入口，pi 里看不到任何提示。启动日志会打印具体原因（含文件名），修好或删除该文件后 `/reload` 即可恢复。（与网关无关的 `/input-history` 和「记住上次使用的模型与思考档位」不受影响，仍然可用。）
+- 不自动重命名现有 provider ID，也不迁移 auth、catalog、last-model、override 或会话记录。能查询当前 Pi registry 所有权时，遇到同 ID 的他方 provider 会跳过覆盖/注销并记录 warning；旧 Pi 在扩展初始绑定阶段没有公开查询接口时，只能依赖保留 ID 校验，**不宣称双扩展冲突已完全认证**。
 
 ## 模型与推理出口
 
@@ -230,7 +231,7 @@ pi
 | `capability_tags`（vision）或 `input_modalities` | `input`：text + image |
 | `provider_id` | 定价与 transport compat 的 vendor 提示 |
 
-带 `image_generation` / `image_edit` / `video_*` 能力标签的模型不注册（coding agent 驱动不了），不会出现在 `/model` 列表里。
+带 `image_generation` / `image_edit` / `video_*` 能力标签的模型不注册（coding agent 驱动不了），不会出现在 `/model` 列表里。目录还设有边界：最多 4096 个可选模型，ID 按 UTF-8 最多 1 KiB，显示名最多 4 KiB；超限成员只丢弃并在 debug 日志计数。若响应没有可信模型，不会用空目录覆盖旧 catalog。
 
 推理出口取网关自报的 `inference_endpoint` / `web_chat_endpoint`，网关没给（或给的值无法识别）时为 `chat_completions`，并可按模型覆盖：
 
@@ -524,7 +525,7 @@ pi 的输入框本来就支持用 ↑↓ 翻看敲过的内容（上限 100 条�
 - **本扩展会缩短进程内的历史寿命**：pi 自己把历史挂在一个进程内只建一次的编辑器实例上，所以 `/reload`、`/new`、`/resume` 之后它原本还在。预填必须新建编辑器实例，而 pi 换编辑器时只搬草稿文本、不搬历史，于是这三个动作之后 ↑ 翻到的是**磁盘上那一份**——没落盘的条目（`!bash`、斜杠命令）就此消失。这是拿「跨进程持久化」换来的，`LLMGATES_INPUT_HISTORY=0` 可以换回 pi 原样。
 - 同一作用域下同时开着多个 pi 时，各自的内存历史相互不可见，要到下次启动预填时才合流；磁盘上的合并是完整的（跨进程文件锁 + 读-改-写）。
 - `/input-history off` 与 `/input-history clear` **只作用于当前 pi 进程**：同机另一个还开着的 pi 在下次提交时会把文件重建（内容只剩新条目）。
-- 历史文件解析失败（手工编辑出错等）时按空历史处理，并会在下一次写入时被整份覆盖。**它不是备份，别往里手写东西。**
+- 历史文件先做 1 MiB 原始字节预算，再解析；每条最多 8 KiB、最多 100 条、总条目最多约 800 KiB。损坏、超大或成员超预算时按空/有界历史处理，状态会标出原因，**不会自动覆盖原文件**；请先用 `/input-history clear` 明确清理。**它不是备份。**
 - 预填走 pi 的自定义编辑器接口：若有别的扩展在本扩展**之后**也调用 `setEditorComponent`（例如 vim 模式类扩展），它会把我们顶掉，**预填静默失效**（记录不受影响）。这是 pi 扩展 API 的固有性质。
 - 不提供单条删除。密钥不慎落盘时只能 `/input-history clear` 整份清掉。
 
@@ -646,7 +647,7 @@ pi **不保存**「上次用的模型」。`~/.pi/agent/settings.json` 里的 `d
 - 网关凭证只来自 `/login`（写入 pi 的 `auth.json`），不从环境变量或配置文件读取，实例之间不共享 key 或 URL。
 - 远程网关须使用 **HTTPS**；HTTP 仅允许 loopback（`localhost`、`127.0.0.0/8`、`::1`、IPv4-mapped loopback）。无 insecure 覆盖开关。
 - 通配地址 `0.0.0.0` 与 `::` **一律拒绝**（与 `LLMGATES_BLOCK_PRIVATE_URLS` 无关）：它们是监听地址，不是可连接的目的地址。网关以 `0.0.0.0:8317` 监听时，base URL 请填 `http://127.0.0.1:8317/v1`。
-- 网关网络调用（`/models`、`/balance`、推理）使用全操作超时、5 MiB 响应体上限、同源手动重定向。
+- `/models`、`/balance` 使用有界 HTTP：全操作超时、5 MiB 响应体上限、同源手动重定向。推理请求委托给 pi-ai adapter；本扩展固定传入 10 分钟总超时与 `maxRetries=0`，但声明的 Pi 兼容范围没有公共 fetch hook，因此**不宣称**扩展层可统一执行 120 秒空闲、64 MiB SSE 累计字节或 redirect=0 策略，具体由对应 pi-ai/SDK 版本负责。
 - 启用 `pricingAutoUpdate` 时，零售价同步从 `raw.githubusercontent.com` 拉取固定 LiteLLM JSON（后台、30s 超时、8 MiB 上限），不阻塞目录或推理。可通过配置或 `LLMGATES_PRICING_AUTO_UPDATE=0` 关闭。
 - TPS / 费用统计在后台队列预处理 assistant usage；畸形 usage 跳过或归零，失败不影响推理（`LLMGATES_DEBUG=1` 记录详情）。
 - 启动采用 cache-first；cache-only、离线或 freshness-window skip 直接使用缓存中的 routing/thinking metadata。session 启动可触发一次后台刷新，但没有周期刷新 timer；失败会 warning 并保留旧 catalog/cache。

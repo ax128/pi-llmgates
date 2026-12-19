@@ -82,6 +82,7 @@ function fakeProviderFactory(options: { blockRefresh?: boolean } = {}) {
 			beginSession: vi.fn(),
 			startInitialPricingSync: vi.fn(),
 			startBackgroundRefresh: vi.fn(async () => refreshGate),
+			hydrationReady: vi.fn(async () => ({ status: "ready" }) as const),
 			refreshEndpointForeground: vi.fn(async () => ({ status: "not-ready" }) as const),
 			shutdown: vi.fn(async () => refreshGate),
 			getInternalState: () => ({ providerId: providerOptions.instance.id, modelCount: 1, generation: 0, hasPending: false }),
@@ -113,6 +114,9 @@ function createPi(options: { beforeRegister?: (provider: Provider) => void } = {
 		unregisterProvider(id: string) {
 			unregistrations.push(id);
 			runtimeProviders.delete(id);
+		},
+		getRegisteredNativeProvider(id: string) {
+			return runtimeProviders.get(id);
 		},
 	} as unknown as ExtensionAPI;
 	return {
@@ -385,6 +389,7 @@ describe("/llmgates management", () => {
 			streamSimple() { throw new Error("not used"); },
 			beginSession: vi.fn(),
 			startBackgroundRefresh: vi.fn(async () => {}),
+			hydrationReady: vi.fn(async () => ({ status: "ready" }) as const),
 			refreshEndpointForeground: vi.fn(async () => ({ status: "not-ready" }) as const),
 			startInitialPricingSync: vi.fn(),
 			shutdown: vi.fn(async () => {

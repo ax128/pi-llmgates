@@ -17,6 +17,9 @@ export const USER_AGENT = `pi-llmgates-provider/${PACKAGE_VERSION}`;
 
 export const DEFAULT_MAX_TOKENS = 16384;
 export const DEFAULT_CONTEXT_WINDOW = 128000;
+export const MAX_CATALOG_MODELS = 4096;
+export const MAX_MODEL_ID_BYTES = 1024;
+export const MAX_MODEL_NAME_BYTES = 4 * 1024;
 
 /** Fixed thinking levels for every plugin model; values pass through unchanged to upstream. */
 export const UNIVERSAL_THINKING_LEVEL_MAP: ThinkingLevelMap = {

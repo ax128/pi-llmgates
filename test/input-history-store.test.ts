@@ -8,6 +8,7 @@ import {
 	inputHistoryFilePath,
 	MAX_ENTRY_BYTES,
 	MAX_HISTORY_ENTRIES,
+	MAX_HISTORY_FILE_BYTES,
 	mergeHistoryEntry,
 	persistInputHistoryEntry,
 	readInputHistoryFile,
@@ -115,6 +116,30 @@ describe("readInputHistoryFile", () => {
 
 	it("returns null for a missing file", () => {
 		expect(readInputHistoryFile("/definitely/not/here.json")).toBeNull();
+	});
+
+	it("bounds valid oversized histories without rewriting the source", async () => {
+		const { agentDir, cleanup } = withTempAgentDir();
+		try {
+			const path = join(agentDir, "history.json");
+			writeFileSync(path, JSON.stringify({ entries: Array.from({ length: MAX_HISTORY_ENTRIES + 2 }, (_, i) => `entry-${i}`) }));
+			const file = readInputHistoryFile(path);
+			expect(file?.entries).toHaveLength(MAX_HISTORY_ENTRIES);
+			expect(file?.incomplete).toBe(true);
+		} finally {
+			cleanup();
+		}
+	});
+
+	it("rejects raw files above the budget before parsing", () => {
+		const { agentDir, cleanup } = withTempAgentDir();
+		try {
+			const path = join(agentDir, "history.json");
+			writeFileSync(path, "x".repeat(MAX_HISTORY_FILE_BYTES + 1));
+			expect(readInputHistoryFile(path)).toBeNull();
+		} finally {
+			cleanup();
+		}
 	});
 
 	it("reads entries, scope and the notice marker", () => {
@@ -227,14 +252,15 @@ describe("persistInputHistoryEntry", () => {
 		}
 	});
 
-	it("replaces an unparseable file rather than failing every later write", async () => {
+	it("leaves an unparseable file untouched until the user clears it", async () => {
 		const { agentDir, cleanup } = withTempAgentDir();
 		try {
 			const path = inputHistoryFilePath(agentDir, "cwd", CWD);
 			mkdirSync(inputHistoryDir(agentDir), { recursive: true, mode: 0o700 });
 			writeFileSync(path, "{ broken");
-			await persistInputHistoryEntry({ agentDir, scope: "cwd", cwd: CWD, text: "a" });
-			expect(readInputHistoryFile(path)?.entries).toEqual(["a"]);
+			const wrote = await persistInputHistoryEntry({ agentDir, scope: "cwd", cwd: CWD, text: "a" });
+			expect(wrote).toBe(false);
+			expect(readFileSync(path, "utf8")).toBe("{ broken");
 		} finally {
 			cleanup();
 		}
@@ -252,6 +278,7 @@ describe("clearInputHistory / statInputHistory", () => {
 			expect(stat.entryCount).toBe(1);
 			expect(stat.sizeBytes).toBeGreaterThan(0);
 			expect(stat.unreadable).toBe(false);
+			expect(stat.incomplete).toBe(false);
 
 			await clearInputHistory(agentDir, "cwd", CWD);
 			expect(existsSync(stat.path)).toBe(false);
