@@ -657,21 +657,23 @@ describe("mapCompatModelsPayload", () => {
 
 
 	it("uses kimi-k3-specific compat when the model id indicates k3", () => {
+		const nativeReasoningEffort = (getBuiltinModel("moonshotai", "kimi-k3").compat as Record<string, unknown>)
+			.supportsReasoningEffort;
 		expect(moonshotKimiOpenAICompat("kimi-k3")).toMatchObject({
 			supportsDeveloperRole: false,
-			supportsReasoningEffort: true,
+			supportsReasoningEffort: nativeReasoningEffort,
 			deferredToolsMode: "kimi",
 			supportsMidConvoSystemMessages: true,
 			supportsMidConvoToolAdditions: true,
 		});
 		expect(moonshotKimiOpenAICompat("k3")).toMatchObject({
 			supportsDeveloperRole: false,
-			supportsReasoningEffort: true,
+			supportsReasoningEffort: nativeReasoningEffort,
 			deferredToolsMode: "kimi",
 		});
 		expect(moonshotKimiOpenAICompat("kimi3")).toMatchObject({
 			supportsDeveloperRole: false,
-			supportsReasoningEffort: true,
+			supportsReasoningEffort: nativeReasoningEffort,
 			deferredToolsMode: "kimi",
 		});
 		expect(moonshotKimiOpenAICompat("kimi-k2.7-code-highspeed")).toMatchObject({

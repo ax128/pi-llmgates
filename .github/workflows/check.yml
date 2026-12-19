@@ -36,7 +36,7 @@ jobs:
           npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP" > "$npm_pack_json"
           filename="$(node -e 'const fs = require("fs"); console.log(JSON.parse(fs.readFileSync(process.argv[1], "utf8"))[0].filename)' "$npm_pack_json")"
           echo "tgz=$RUNNER_TEMP/$filename" >> "$GITHUB_OUTPUT"
-      - run: bash ./scripts/assert-tarball.sh "${{ steps.pack.outputs.tgz }}"
+      - run: bash ./scripts/lib/assert-tarball.sh "${{ steps.pack.outputs.tgz }}"
       - id: unpack-smoke
         run: |
           smoke_dir="$RUNNER_TEMP/pi-llmgates-package-smoke"
