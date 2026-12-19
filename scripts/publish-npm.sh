@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
-# Publish @llmgates_api/pi-llmgates-provider using NPM_TOKEN from .env
-# Typical agent flow:
-#   1) ./scripts/pre-publish-gate.sh + gate-record-pass.sh
-#   2) node ./scripts/npm-publish-auth-link.mjs   # send URL to user
-#   3) ./scripts/publish-npm.sh --otp=<code>      # after user replies
+# Publish @llmgates_api/pi-llmgates-provider using NPM_TOKEN from .env.
+# Gate flow: pre-publish-gate.sh → unpacked-directory verification → gate-record-pass.sh
+# → OTP auth conversation → this script. This script never performs the OTP conversation.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -14,29 +12,16 @@ if [[ ! -f .env ]]; then
 	exit 1
 fi
 
-# Read the token without exporting it. check / build / pack must not see NPM_TOKEN:
-# those steps execute dependency code. Only npm publish and npm view get it via a
-# prefix assignment. Unset any pre-exported value so a caller who sourced .env
-# first (the old handbook flow) cannot leak the token into those processes.
 read_npm_token() {
 	node --input-type=module -e '
 		import { readFileSync } from "node:fs";
 		let text;
-		try {
-			text = readFileSync(".env", "utf8");
-		} catch {
-			process.exit(2);
-		}
+		try { text = readFileSync(".env", "utf8"); } catch { process.exit(2); }
 		for (const line of text.split(/\r?\n/)) {
 			const m = line.match(/^\s*NPM_TOKEN\s*=\s*(.*?)\s*$/);
 			if (!m) continue;
 			let value = m[1];
-			if (
-				(value.startsWith("\"") && value.endsWith("\"")) ||
-				(value.startsWith("'\''") && value.endsWith("'\''"))
-			) {
-				value = value.slice(1, -1);
-			}
+			if ((value.startsWith("\"") && value.endsWith("\"")) || (value.startsWith("'"'"'") && value.endsWith("'"'"'"))) value = value.slice(1, -1);
 			if (!value) process.exit(1);
 			process.stdout.write(value);
 			process.exit(0);
@@ -52,104 +37,68 @@ NPM_TOKEN_VALUE="$(read_npm_token)" || {
 unset NPM_TOKEN
 
 PASS_FILE=".gate/pre-publish-pass.json"
-# What a release commit is allowed to touch after the gate ran: the version
-# literals (docs/npm-package.md carries its own install examples) plus the
-# release notes. Everything else — extensions/, deps, scripts, other docs —
-# invalidates the gate, because the gate validated the built artifact.
-# Keep this in sync with docs/pre-publish-gate.md §6 and npm-package.md §3.2.
-BUMP_ALLOWED='^(package\.json|package-lock\.json|README\.md|README\.en\.md|CHANGELOG\.md|docs/npm-package\.md)$'
+BUILD_FILE=".gate/pre-publish-build.json"
 HEAD="$(git rev-parse HEAD)"
 GATE_COMMIT=""
+GATE_VERSION=""
+
 if [[ "${GATE_SKIP:-}" == "1" ]]; then
-	echo "warning: GATE_SKIP=1 — bypassing pre-publish gate (maintainer emergency only; agents must not use)" >&2
+	echo "warning: GATE_SKIP=1 — maintainer emergency override; no receipt will be treated as proof" >&2
 else
-	if [[ ! -f "$PASS_FILE" ]]; then
-		echo "error: missing $PASS_FILE — complete docs/pre-publish-gate.md §2–§4, then run ./scripts/gate-record-pass.sh" >&2
+	node ./scripts/gate-receipt.mjs assert-clean
+	if [[ ! -f "$PASS_FILE" || ! -f "$BUILD_FILE" ]]; then
+		echo "error: missing gate receipts — complete docs/pre-publish-gate.md §2–§4 first" >&2
 		exit 1
 	fi
-
 	GATE_COMMIT="$(node -p "require('./${PASS_FILE}').commit")"
+	GATE_VERSION="$(node -p "require('./${PASS_FILE}').version_at_gate")"
 	GATE_STATUS="$(node -p "require('./${PASS_FILE}').status")"
-	if [[ "$GATE_STATUS" != "PASS" ]]; then
-		echo "error: $PASS_FILE status is not PASS" >&2
+	GATE_SCHEMA="$(node -p "require('./${PASS_FILE}').schema")"
+	if [[ "$GATE_STATUS" != "PASS" || "$GATE_SCHEMA" != "pre-publish-gate/v2" ]]; then
+		echo "error: $PASS_FILE is not a valid v2 PASS receipt" >&2
 		exit 1
 	fi
-
 	if [[ "$HEAD" == "$GATE_COMMIT" ]]; then
-		: # gate commit is current HEAD
-	elif [[ -n "$(git diff --name-only "$GATE_COMMIT" HEAD || true)" ]]; then
-		CHANGED="$(git diff --name-only "$GATE_COMMIT" HEAD || true)"
-		while IFS= read -r file; do
-			[[ -z "$file" ]] && continue
-			if [[ ! "$file" =~ $BUMP_ALLOWED ]]; then
-				echo "error: gate commit ($GATE_COMMIT) != HEAD ($HEAD)" >&2
-				echo "error: non-bump change since gate: $file — re-run full pre-publish gate" >&2
-				exit 1
-			fi
-		done <<<"$CHANGED"
-		echo "==> gate at $GATE_COMMIT, HEAD at $HEAD (bump-only changes since gate)"
+		:
 	else
-		echo "error: gate commit ($GATE_COMMIT) != HEAD ($HEAD)" >&2
-		exit 1
+		node ./scripts/validate-bump.mjs "$GATE_COMMIT" "$HEAD"
+		echo "==> validated bump-only changes since gate commit $GATE_COMMIT"
 	fi
-fi
-
-# Load gate commit from pass file when skipping validation (bump re-pack still needs it)
-if [[ -z "$GATE_COMMIT" && -f "$PASS_FILE" ]]; then
-	GATE_COMMIT="$(node -p "require('./${PASS_FILE}').commit")"
 fi
 
 VERSION="$(node -p "require('./package.json').version")"
 echo "Publishing @llmgates_api/pi-llmgates-provider@$VERSION"
 
-GATE_VERSION=""
-if [[ -f "$PASS_FILE" ]]; then
-	GATE_VERSION="$(node -p "require('./${PASS_FILE}').version_at_gate")"
-fi
-
-# Skip full check when only finishing an OTP publish after a prior check
 if [[ "${SKIP_CHECK:-}" != "1" ]]; then
 	npm run check
 fi
 
-if [[ -n "$GATE_VERSION" && "$GATE_VERSION" != "$VERSION" ]]; then
-	echo "==> version bumped since gate ($GATE_VERSION → $VERSION); re-packing publish tarball"
-	CHANGED="$(git diff --name-only "$GATE_COMMIT" HEAD || true)"
-	while IFS= read -r file; do
-		[[ -z "$file" ]] && continue
-		if [[ ! "$file" =~ $BUMP_ALLOWED ]]; then
-			echo "error: non-bump change since gate: $file — re-run full pre-publish gate" >&2
-			exit 1
-		fi
-	done <<<"$CHANGED"
-	PACK_OUTPUT="$(npm pack 2>&1)"
-	PUBLISH_TGZ="$(echo "$PACK_OUTPUT" | tail -1)"
-	# shellcheck source=lib/assert-tarball.sh
-	source "$ROOT/scripts/lib/assert-tarball.sh"
-	assert_publish_tarball "$PUBLISH_TGZ"
-	PUBLISH_SHA256="$(sha256sum "$PUBLISH_TGZ" | awk '{print $1}')"
-	echo "  publish tarball: $PUBLISH_TGZ"
-	echo "  sha256: $PUBLISH_SHA256"
-else
-	npm pack --dry-run
+# Pack only after the explicit build. npm pack also runs prepack, whose clean build
+# removes stale dist files again. The tarball below is the exact artifact passed to
+# npm publish; the final receipt binds its bytes before any registry operation.
+npm run build
+PACK_OUTPUT="$(npm pack 2>&1)"
+PUBLISH_TGZ="$(echo "$PACK_OUTPUT" | tail -1)"
+if [[ ! -f "$PUBLISH_TGZ" ]]; then
+	echo "error: npm pack did not produce $PUBLISH_TGZ" >&2
+	exit 1
 fi
 
-# `npm publish --ignore-scripts` skips prepack, so the build does NOT run at publish
-# time — until now the freshness of dist/ rested entirely on a side effect of the
-# npm pack above. Build explicitly and assert the entry points exist: a stale or
-# missing dist/ publishes an extension that pi loads silently as a no-op, which is
-# the exact failure mode README documents for `pi install git:`.
-echo "==> building publish artifacts (publish runs with --ignore-scripts)"
-npm run build
+# shellcheck source=lib/assert-tarball.sh
+source "$ROOT/scripts/lib/assert-tarball.sh"
+assert_publish_tarball "$PUBLISH_TGZ"
 
-for entry in dist/index.js dist/tps.js; do
-	if [[ ! -f "$entry" ]]; then
-		echo "error: build did not produce $entry — refusing to publish" >&2
-		exit 1
-	fi
-done
+if [[ "${GATE_SKIP:-}" != "1" ]]; then
+	PUBLISH_SHA256="$(sha256sum "$PUBLISH_TGZ" | awk '{print $1}')"
+	node ./scripts/gate-receipt.mjs final \
+		--tgz "$PUBLISH_TGZ" \
+		--build-file "$BUILD_FILE" \
+		--pass-file "$PASS_FILE" >/dev/null
+	echo "  final receipt: .gate/pre-publish-final.json"
+	echo "  final sha256:  $PUBLISH_SHA256"
+fi
 
-NPM_TOKEN="$NPM_TOKEN_VALUE" npm publish --access public --ignore-scripts "$@"
+NPM_TOKEN="$NPM_TOKEN_VALUE" npm publish "$PUBLISH_TGZ" --access public --ignore-scripts "$@"
 
 REMOTE="$(NPM_TOKEN="$NPM_TOKEN_VALUE" npm view @llmgates_api/pi-llmgates-provider version)"
 echo "Published. registry version=$REMOTE"

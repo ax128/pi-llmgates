@@ -71,9 +71,10 @@ npm run gate
 
 脚本会：
 
-- 跑 `npm run check` 与 `npm pack`
-- 断言 tarball 含 `package.json`、`dist/index.js`、`dist/tps.js`、`README.md`、`README.en.md`、`CHANGELOG.md`、`LICENSE`（断言来自 `scripts/lib/assert-tarball.sh`，`publish-npm.sh` 的 bump re-pack 分支也会跑同一份）
-- 计算 sha256 并写入 `.gate/pre-publish-build.json`（已 gitignore）
+- 先拒绝所有非忽略的 tracked/untracked dirty worktree，再跑 `npm run check` 与 `npm pack`
+- `npm run build` 在编译前清理 `dist/`，并写入 `.gate/dist-manifest.json`；tarball 断言会把 manifest 与实际 `package/dist/` 文件集合逐项比较，拒绝旧编译残留
+- 断言 tarball 含 `package.json`、`dist/index.js`、`dist/tps.js`、`README.md`、`README.en.md`、`CHANGELOG.md`、`LICENSE`（断言来自 `scripts/lib/assert-tarball.sh`）
+- 计算 sha256、commit、工作树状态指纹、diff 指纹和 manifest 指纹，写入 `.gate/pre-publish-build.json`（已 gitignore，schema v2）
 
 **通过标准：**
 
@@ -298,7 +299,7 @@ loopback）返回与请求**不同系列**的模型；方案与覆盖边界见
 Agent **可以**在本机执行 §2 脚本、用 §3 命令安装 `.tgz`、根据 §4.1–4.2 清单在 pi 里代操作，但：
 
 1. 必须依据**实际 git diff / PR 说明**勾选 §4.2，不得空跑 smoke 就宣称通过  
-2. §4 完成后运行 `./scripts/gate-record-pass.sh --tests "login,smoke-reload,..."`（或 `npm run gate:record -- --tests "..."`），并在对话中贴 **§5 回执**  
+2. §4 完成后运行 `./scripts/gate-record-pass.sh --tests "login,smoke-reload,..." --install-method pi-unpacked-dir --pi-version 1.6.1 --verified-by "name"`（或 `npm run gate:record -- ...`），并在对话中贴 **§5 回执**
 3. 若缺少可用的网关凭证或无法启动 pi，**不得**跳过门禁直接 publish；应请用户补测或代测
 
 ### 4.4 rpc 驱动的隔离验证（Agent 推荐做法）
@@ -396,10 +397,14 @@ grep "last model restore" out.jsonl      # model=restored/cli-model/session-rest
 §4 通过后、**升版本之前**，运行：
 
 ```bash
-./scripts/gate-record-pass.sh --tests "login,smoke-reload,endpoint-switch" --by "agent+user"
+./scripts/gate-record-pass.sh \
+  --tests "login,smoke-reload,endpoint" \
+  --install-method pi-unpacked-dir \
+  --pi-version 1.6.1 \
+  --verified-by "agent+user"
 ```
 
-这会写入 `.gate/pre-publish-pass.json`（gitignore）。`./scripts/publish-npm.sh` **会校验**该文件与当前 `HEAD` commit 一致；无文件则拒绝 publish。
+这会写入 `.gate/pre-publish-pass.json`（gitignore）。`tests` 只能使用受控 ID；安装方式、Pi 版本和验证人会以 `manual_witness` 保存，明确表示人工见证而不是机器证明。`./scripts/publish-npm.sh` **会校验**该 v2 文件与当前 `HEAD` / tarball SHA 一致；无文件、旧 schema 或篡改 tarball 均拒绝 publish。
 
 在对话 / PR / 笔记中贴出以下信息（可复制模板）：
 
@@ -409,11 +414,12 @@ grep "last model restore" out.jsonl      # model=restored/cli-model/session-rest
 - commit: `main` @ `<full-sha>`
 - 构建: `npm run check` ✅ · tarball `llmgates_api-pi-llmgates-provider-<version>.tgz`
 - tarball sha256: `<sha256>`（见 `.gate/pre-publish-build.json`）
-- 本地安装: 解包 `.tgz` 后 `pi install /tmp/llg-pkg` ✅
-- 功能验证: （列出实际执行的项，如 login、catalog、/endpoint、2API…）
-- 验证人: （姓名 / Agent + 用户确认）
+- 本地安装: `pi install /tmp/llg-pkg`（人工见证字段，不是自动安装证明）
+- Pi 版本: `<version>`
+- 功能验证 ID: `login,catalog,endpoint,...`
+- 验证人: `<name / Agent + 用户确认>`
 - 时间: YYYY-MM-DD
-- 备注: （若 bump 后仅版本变更，publish 时将 re-pack）
+- 备注: bump-only 变更由 `validate-bump.mjs` 检查，publish 时会生成并校验 `.gate/pre-publish-final.json`
 ```
 
 **未出现 PASS 回执且未生成 `.gate/pre-publish-pass.json` → Agent 不得：**
@@ -435,8 +441,8 @@ grep "last model restore" out.jsonl      # model=restored/cli-model/session-rest
 **bump 与 re-pack 规则：**
 
 - 门禁在 **pre-bump commit** 上完成（验证代码行为）。
-- 发布提交**只可**触及这六个文件——`package.json`、`package-lock.json`、`README.md`、`README.en.md`、`docs/npm-package.md`、`CHANGELOG.md`（即 `publish-npm.sh` 里的 `BUMP_ALLOWED`）→ **不必**重复 §4，但 publish 时 `publish-npm.sh` 会 **re-pack**。
-- 碰到白名单以外的任何文件（`extensions/`、依赖、`scripts/`、其他 docs）→ `publish-npm.sh` 拒绝发布，须从 §2 **完整**重跑门禁。改动这六个文件之外的东西时，请在跑门禁**之前**改完。
+- 发布提交**只可**触及这六个文件——`package.json`、`package-lock.json`、`README.md`、`README.en.md`、`docs/npm-package.md`、`CHANGELOG.md`；`validate-bump.mjs` 还会限制包元数据只改 version、README/安装文档只做版本替换，并要求 CHANGELOG 有新版本标题。→ **不必**重复 §4，但 publish 时 `publish-npm.sh` 会 **re-pack** 并写最终 receipt。
+- 碰到白名单以外的任何文件（`extensions/`、依赖、`scripts/`、其他 docs）→ `publish-npm.sh` 拒绝发布，须从 §2 **完整**重跑门禁。dirty worktree、receipt schema 错误、receipt/tarball SHA 不一致也一律拒绝。
 
 紧急人工 override（**Agent 禁止使用**）：`GATE_SKIP=1 ./scripts/publish-npm.sh --otp=...`
 
