@@ -298,39 +298,63 @@ export function registerCompatGateways(
 		return true;
 	}
 
+	async function retireProviderRuntime(
+		providerId: string,
+		provider?: CompatProvider,
+	): Promise<string[]> {
+		const trackedProvider =
+			provider ?? locallyRegisteredProviders.get(providerId.toLowerCase());
+		const failures: string[] = [];
+		if (trackedProvider) {
+			try {
+				await trackedProvider.shutdown();
+			} catch (error) {
+				failures.push(`provider shutdown: ${errorText(error)}`);
+			}
+		}
+
+		const ownership = registeredProviderLookup(providerId);
+		const locallyOwned =
+			trackedProvider !== undefined &&
+			locallyRegisteredProviders.get(providerId.toLowerCase()) === trackedProvider;
+		if (
+			ownership.available &&
+			ownership.provider &&
+			ownership.provider !== trackedProvider
+		) {
+			logWarn(
+				`Skipped unregister for ${providerId}: runtime registry is owned by another provider.`,
+			);
+			if (failures.length === 0) locallyRegisteredProviders.delete(providerId.toLowerCase());
+		} else if (ownership.available || locallyOwned) {
+			try {
+				pi.unregisterProvider(providerId);
+				if (failures.length === 0) locallyRegisteredProviders.delete(providerId.toLowerCase());
+			} catch (error) {
+				failures.push(`runtime unregister: ${errorText(error)}`);
+			}
+		} else {
+			logWarn(
+				`Skipped unregister for ${providerId}: runtime ownership cannot be queried safely and this runtime did not register the provider.`,
+			);
+		}
+
+		// Keep a failed runtime provider in the local map so the next cleanup pass can
+		// retry shutdown/unregister instead of deleting persisted state around it.
+		if (trackedProvider && failures.length === 0 && providers.get(trackedProvider.id) === trackedProvider) {
+			providers.delete(trackedProvider.id);
+		}
+		return failures;
+	}
+
 	async function retirePreviousProvider(instanceId: string): Promise<void> {
 		const previousEntry = [...providers.entries()].find(
 			([id]) => id.toLowerCase() === instanceId.toLowerCase(),
 		);
 		if (!previousEntry) return;
 
-		const [previousKey, previousProvider] = previousEntry;
-		providers.delete(previousKey);
-		const failures: string[] = [];
-		try {
-			await previousProvider.shutdown();
-		} catch (error) {
-			failures.push(`provider shutdown: ${errorText(error)}`);
-		}
-		const ownership = registeredProviderLookup(previousProvider.id);
-		const locallyOwned =
-			locallyRegisteredProviders.get(previousProvider.id.toLowerCase()) === previousProvider;
-		if (ownership.available && ownership.provider && ownership.provider !== previousProvider) {
-			logWarn(
-				`Skipped unregister for ${previousProvider.id}: runtime registry is owned by another provider.`,
-			);
-		} else if (ownership.available || locallyOwned) {
-			try {
-				pi.unregisterProvider(previousProvider.id);
-				locallyRegisteredProviders.delete(previousProvider.id.toLowerCase());
-			} catch (error) {
-				failures.push(`runtime unregister: ${errorText(error)}`);
-			}
-		} else {
-			logWarn(
-				`Skipped unregister for ${previousProvider.id}: runtime ownership cannot be queried safely and this runtime did not register the provider.`,
-			);
-		}
+		const [, previousProvider] = previousEntry;
+		const failures = await retireProviderRuntime(previousProvider.id, previousProvider);
 		if (failures.length > 0) {
 			throw new Error(
 				`Previous runtime provider retirement failed for ${instanceId}; ` +
@@ -787,34 +811,14 @@ export function registerCompatGateways(
 				}
 
 				const provider = providers.get(instance.id);
-				if (provider) providers.delete(instance.id);
-				const failures: string[] = [];
-				if (provider) {
-					try {
-						await provider.shutdown();
-					} catch (error) {
-						failures.push(`provider shutdown: ${errorText(error)}`);
-					}
-				}
-				const ownership = registeredProviderLookup(instance.id);
-				const locallyOwned =
-					provider !== undefined &&
-					locallyRegisteredProviders.get(instance.id.toLowerCase()) === provider;
-				if (ownership.available && ownership.provider && ownership.provider !== provider) {
-					logWarn(
-						`Skipped unregister for ${instance.id}: runtime registry is owned by another provider.`,
+				const failures = await retireProviderRuntime(instance.id, provider);
+				if (failures.length > 0) {
+					ctx.ui.notify(
+						`Compatible gateway instance "${instance.id}" removal was partial: ${failures.join("; ")}; ` +
+							"registry and credentials were kept so the cleanup can be retried.",
+						"warning",
 					);
-				} else if (ownership.available || locallyOwned) {
-					try {
-						pi.unregisterProvider(instance.id);
-						locallyRegisteredProviders.delete(instance.id.toLowerCase());
-					} catch (error) {
-						failures.push(`runtime unregister: ${errorText(error)}`);
-					}
-				} else {
-					logWarn(
-						`Skipped unregister for ${instance.id}: runtime ownership cannot be queried safely and this runtime did not register the provider.`,
-					);
+					return;
 				}
 				try {
 					await removeInstance(agentDir, instance.id);

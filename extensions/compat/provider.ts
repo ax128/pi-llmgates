@@ -26,6 +26,9 @@ import {
 	applyUniversalThinkingLevelMapToModel,
 	applyInferenceBaseUrlToModel,
 	isOfflineMode,
+	MAX_CATALOG_MODELS,
+	MAX_MODEL_ID_BYTES,
+	MAX_MODEL_NAME_BYTES,
 	modelForInferenceRequest,
 	storedModelBaseUrlMatches,
 	type GatewayModel,
@@ -453,7 +456,9 @@ function isStoredModelValid(
 	return (
 		typeof value.id === "string" &&
 		Boolean(value.id.trim()) &&
+		Buffer.byteLength(value.id, "utf8") <= MAX_MODEL_ID_BYTES &&
 		typeof value.name === "string" &&
+		Buffer.byteLength(value.name, "utf8") <= MAX_MODEL_NAME_BYTES &&
 		value.provider === providerId &&
 		storedModelBaseUrlMatches(
 			value as { baseUrl: unknown; api: unknown },
@@ -898,6 +903,7 @@ export function createCompatProvider(
 			.filter((model) =>
 				isStoredModelValid(model, providerId, connection.baseUrl),
 			)
+			.slice(0, MAX_CATALOG_MODELS)
 			.map((model) => ({ ...model, cost: { ...model.cost } }));
 		if (valid.length === 0) return;
 		patchCachedModels(valid, connection.baseUrl);
@@ -1443,7 +1449,10 @@ export function createCompatProvider(
 		},
 		beginSession(_reason: string): void {
 			const restartingAfterShutdown = shutDown;
-			if (!publishedCatalog) resetHydration();
+			// A successful cache-only hydration intentionally leaves publishedCatalog
+			// unset, because it has no pricing/catalog metadata. Do not discard that
+			// ready barrier at session start; only an unavailable read needs a retry.
+			if (hydrationResult?.status === "unavailable") resetHydration();
 			sessionController?.abort();
 			generation += 1;
 			sessionController = new AbortController();

@@ -98,9 +98,12 @@ function fakeProviderFactory() {
 	return { providers, createProvider, releaseById };
 }
 
-function createPi(options: { failProviderId?: string; withLookup?: boolean } = {}) {
+function createPi(
+	options: { failProviderId?: string; failUnregisterId?: string; withLookup?: boolean } = {},
+) {
 	const registered: Provider[] = [];
 	const unregistered: string[] = [];
+	let failUnregisterId = options.failUnregisterId;
 	const handlers = new Map<string, Array<(event: unknown) => unknown>>();
 	const pi = {
 		on(event: string, handler: (event: unknown) => unknown) {
@@ -115,9 +118,11 @@ function createPi(options: { failProviderId?: string; withLookup?: boolean } = {
 			registered.push(provider);
 		},
 		unregisterProvider(id: string) {
+			if (id === failUnregisterId) throw new Error("runtime unregister exploded");
 			unregistered.push(id);
-			const index = registered.findIndex((provider) => provider.id === id);
-			if (index !== -1) registered.splice(index, 1);
+			for (let index = registered.length - 1; index >= 0; index -= 1) {
+				if (registered[index]?.id === id) registered.splice(index, 1);
+			}
 		},
 		...(options.withLookup === false
 			? {}
@@ -132,6 +137,9 @@ function createPi(options: { failProviderId?: string; withLookup?: boolean } = {
 		pi,
 		registered,
 		unregistered,
+		setFailUnregister(id: string | undefined) {
+			failUnregisterId = id;
+		},
 		async emit(event: string, payload: unknown = {}) {
 			await Promise.all((handlers.get(event) ?? []).map((handler) => handler(payload)));
 		},
@@ -203,6 +211,34 @@ describe("compat lifecycle", () => {
 			expect(registration.providers.has(instance.id)).toBe(false);
 			expect(pi.unregistered).toEqual([instance.id]);
 		} finally {
+			cleanup();
+		}
+	});
+
+	it("retries logout cleanup after runtime unregister failure", async () => {
+		const { agentDir, cleanup } = withTempAgentDir();
+		const instance = INSTANCES[0]!;
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		const pi = createPi({ failUnregisterId: instance.id });
+		try {
+			seedStartup(agentDir, [instance]);
+			registerCompatGateways(pi.pi, agentDir);
+			await pi.emit("session_start", { reason: "start" });
+			await deleteProviderAuthEntry(agentDir, instance.id);
+
+			await vi.waitFor(
+				() => expect(warn).toHaveBeenCalledWith(expect.stringMatching(/provider cleanup.*runtime unregister/i)),
+				{ timeout: 5_000 },
+			);
+			expect(listInstances(agentDir)).toEqual([instance]);
+
+			pi.setFailUnregister(undefined);
+			await pi.emit("session_start", { reason: "retry" });
+			await vi.waitFor(() => expect(listInstances(agentDir)).toEqual([]), { timeout: 5_000 });
+			expect(pi.unregistered).toEqual([instance.id]);
+			expect(pi.registered.map((provider) => provider.id)).not.toContain(instance.id);
+		} finally {
+			warn.mockRestore();
 			cleanup();
 		}
 	});
