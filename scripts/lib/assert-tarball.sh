@@ -7,6 +7,8 @@
 #   source ./scripts/lib/assert-tarball.sh && assert_publish_tarball <file.tgz>
 set -euo pipefail
 
+ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+
 assert_publish_tarball() {
 	local tgz="${1:-}"
 	if [[ -z "$tgz" || ! -f "$tgz" ]]; then
@@ -38,6 +40,13 @@ assert_publish_tarball() {
 			return 1
 		fi
 	done
+	local manifest="${DIST_MANIFEST:-$ROOT/.gate/dist-manifest.json}"
+	if [[ -f "$manifest" ]]; then
+		if ! node "$ROOT/scripts/assert-tarball.mjs" "$tgz" "$manifest"; then
+			rm -f "$tar_list"
+			return 1
+		fi
+	fi
 	rm -f "$tar_list"
 }
 

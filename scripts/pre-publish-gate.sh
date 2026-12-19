@@ -10,6 +10,8 @@ echo "==> Pre-publish gate — build step (§2)"
 echo "    Full checklist: docs/pre-publish-gate.md"
 echo
 
+node ./scripts/gate-receipt.mjs assert-clean
+
 echo "==> npm run check"
 npm run check
 
@@ -31,27 +33,7 @@ source "$ROOT/scripts/lib/assert-tarball.sh"
 assert_publish_tarball "$TGZ"
 
 SHA256="$(sha256sum "$TGZ" | awk '{print $1}')"
-BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-mkdir -p .gate
-
-export GATE_COMMIT="$COMMIT"
-export GATE_VERSION="$VERSION"
-export GATE_TGZ="$TGZ"
-export GATE_SHA256="$SHA256"
-export GATE_BUILT_AT="$BUILT_AT"
-node <<'EOF'
-const fs = require("node:fs");
-const payload = {
-	schema: "pre-publish-gate/v1",
-	phase: "build",
-	commit: process.env.GATE_COMMIT,
-	version: process.env.GATE_VERSION,
-	tgz: process.env.GATE_TGZ,
-	sha256: process.env.GATE_SHA256,
-	built_at: process.env.GATE_BUILT_AT,
-};
-fs.writeFileSync(".gate/pre-publish-build.json", JSON.stringify(payload, null, 2) + "\n");
-EOF
+node ./scripts/gate-receipt.mjs build --tgz "$TGZ" --manifest .gate/dist-manifest.json >/dev/null
 
 echo
 echo "Build step: PASS"

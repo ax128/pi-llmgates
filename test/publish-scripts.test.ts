@@ -1,4 +1,5 @@
 import { execFileSync, execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import {
 	copyFileSync,
@@ -18,6 +19,7 @@ const execFileAsync = promisify(execFile);
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const assertScript = join(repoRoot, "scripts/lib/assert-tarball.sh");
 const recordScript = join(repoRoot, "scripts/gate-record-pass.sh");
+const receiptScript = join(repoRoot, "scripts/gate-receipt.mjs");
 // Snapshotted before any test runs: nothing here may create or destroy a real receipt.
 const gateReceiptExisted = existsSync(join(repoRoot, ".gate/pre-publish-pass.json"));
 
@@ -68,31 +70,22 @@ describe("assert-tarball.sh", () => {
 	});
 });
 
-describe("publish-npm.sh bump whitelist", () => {
-	it("allows README.en.md and still rejects extensions/", () => {
+describe("publish receipt tooling", () => {
+	it("binds npm publish to the packed tarball and writes a final receipt", () => {
 		const source = readFileSync(join(repoRoot, "scripts/publish-npm.sh"), "utf8");
-		const match = source.match(/BUMP_ALLOWED='([^']+)'/);
-		expect(match).not.toBeNull();
-		const allowed = new RegExp(match![1]!);
-		expect(allowed.test("README.en.md")).toBe(true);
-		expect(allowed.test("README.md")).toBe(true);
-		expect(allowed.test("package.json")).toBe(true);
-		expect(allowed.test("extensions/index.ts")).toBe(false);
-		expect(allowed.test("scripts/publish-npm.sh")).toBe(false);
+		expect(source).toContain('npm publish "$PUBLISH_TGZ"');
+		expect(source).toContain("gate-receipt.mjs final");
+		expect(source).not.toContain('npm publish --access public --ignore-scripts "$@"');
 	});
 });
 
-describe("gate-record-pass.sh injection", () => {
-	/**
-	 * The script is hard-wired to `cd $ROOT` + `.gate/`, so it is copied into a
-	 * throwaway git repo. Running it against this checkout would rewrite the real
-	 * `.gate/pre-publish-pass.json`, and an interrupted run would leave a PASS
-	 * receipt behind that `publish-npm.sh` would accept.
-	 */
+describe("gate-record-pass.sh schema", () => {
 	function gateSandbox(): { root: string; commit: string } {
 		const root = mkdtempSync(join(tmpdir(), "llg-gate-"));
 		mkdirSync(join(root, "scripts"), { recursive: true });
 		copyFileSync(recordScript, join(root, "scripts/gate-record-pass.sh"));
+		copyFileSync(receiptScript, join(root, "scripts/gate-receipt.mjs"));
+		writeFileSync(join(root, ".gitignore"), ".gate/\nfixture.tgz\n");
 		const git = (...args: string[]) =>
 			execFileSync(
 				"git",
@@ -100,45 +93,66 @@ describe("gate-record-pass.sh injection", () => {
 				{ cwd: root, encoding: "utf8" },
 			);
 		git("init", "-q");
-		git("commit", "-q", "--allow-empty", "-m", "fixture");
+		git("add", ".");
+		git("commit", "-q", "-m", "fixture");
 		return { root, commit: git("rev-parse", "HEAD").trim() };
 	}
 
-	it("records a tests value containing quotes as structured JSON", async () => {
+	it("accepts controlled witness fields and emits the v2 manual schema", async () => {
 		const { root, commit } = gateSandbox();
 		try {
 			mkdirSync(join(root, ".gate"), { recursive: true });
-			writeFileSync(
-				join(root, ".gate/pre-publish-build.json"),
-				`${JSON.stringify(
-					{
-						schema: "pre-publish-gate/v1",
-						phase: "build",
-						commit,
-						version: "0.0.0-test",
-						tgz: "fixture.tgz",
-						sha256: "abc",
-						built_at: "2026-01-01T00:00:00Z",
-					},
-					null,
-					2,
-				)}\n`,
-			);
+			const tgz = join(root, "fixture.tgz");
+			writeFileSync(tgz, "fixture");
+			writeFileSync(join(root, ".gate/pre-publish-build.json"), `${JSON.stringify({
+				schema: "pre-publish-gate/v2",
+				phase: "build",
+				commit,
+				version: "0.0.0-test",
+				tgz,
+				sha256: createHash("sha256").update("fixture").digest("hex"),
+				built_at: "2026-01-01T00:00:00Z",
+			}, null, 2)}\n`);
 
 			await execFileAsync(
 				"bash",
-				[join(root, "scripts/gate-record-pass.sh"), "--tests", 'login","x', "--by", "test"],
+				[join(root, "scripts/gate-record-pass.sh"), "--tests", "login,compat-1.6.1", "--install-method", "pi-unpacked-dir", "--pi-version", "1.6.1", "--verified-by", "test"],
 				{ cwd: root },
 			);
 
 			const pass = JSON.parse(readFileSync(join(root, ".gate/pre-publish-pass.json"), "utf8")) as {
-				tests: string[];
-				verified_by: string;
+				schema: string;
+				manual_witness: { tests: string[]; install_method: string; pi_version: string; verified_by: string };
 				commit: string;
 			};
-			expect(pass.tests).toEqual(['login"', '"x']);
-			expect(pass.verified_by).toBe("test");
+			expect(pass.schema).toBe("pre-publish-gate/v2");
+			expect(pass.manual_witness).toMatchObject({
+				tests: ["login", "compat-1.6.1"],
+				install_method: "pi-unpacked-dir",
+				pi_version: "1.6.1",
+				verified_by: "test",
+			});
 			expect(pass.commit).toBe(commit);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("rejects arbitrary test IDs", async () => {
+		const { root, commit } = gateSandbox();
+		try {
+			mkdirSync(join(root, ".gate"), { recursive: true });
+			const tgz = join(root, "fixture.tgz");
+			writeFileSync(tgz, "fixture");
+			writeFileSync(join(root, ".gate/pre-publish-build.json"), JSON.stringify({
+				schema: "pre-publish-gate/v2", phase: "build", commit, version: "0.0.0-test", tgz,
+				sha256: createHash("sha256").update("fixture").digest("hex"), built_at: "now",
+			}));
+			await expect(execFileAsync(
+				"bash",
+				[join(root, "scripts/gate-record-pass.sh"), "--tests", "login,arbitrary", "--install-method", "pi-unpacked-dir", "--pi-version", "1.6.1", "--verified-by", "test"],
+				{ cwd: root },
+			)).rejects.toThrow(/unsupported gate test id/i);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
