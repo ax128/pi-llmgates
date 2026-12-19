@@ -189,6 +189,8 @@ export function registerCompatGateways(
 	const providers = new Map<string, CompatProvider>();
 	/** Providers successfully registered by this runtime, used when Pi has no ownership lookup. */
 	const locallyRegisteredProviders = new Map<string, CompatProvider>();
+	/** Providers removed from the active map but awaiting retryable shutdown/unregister cleanup. */
+	const retiringProviders = new Map<string, CompatProvider>();
 	const idTransactions = new Map<string, Promise<void>>();
 	const reservedProviderIds = [...(options.reservedProviderIds ?? [])];
 	const watchImpl = options.watchImpl ?? watch;
@@ -302,9 +304,18 @@ export function registerCompatGateways(
 		providerId: string,
 		provider?: CompatProvider,
 	): Promise<string[]> {
+		const key = providerId.toLowerCase();
 		const trackedProvider =
-			provider ?? locallyRegisteredProviders.get(providerId.toLowerCase());
+			provider ?? locallyRegisteredProviders.get(key) ?? retiringProviders.get(key);
 		const failures: string[] = [];
+
+		// Stop advertising the provider before awaiting shutdown. A refresh completion
+		// can arrive while shutdown is draining; leaving it in `providers` would let
+		// registerCurrent() re-register a provider that the user is removing.
+		if (trackedProvider && providers.get(trackedProvider.id) === trackedProvider) {
+			providers.delete(trackedProvider.id);
+			retiringProviders.set(key, trackedProvider);
+		}
 		if (trackedProvider) {
 			try {
 				await trackedProvider.shutdown();
@@ -316,7 +327,7 @@ export function registerCompatGateways(
 		const ownership = registeredProviderLookup(providerId);
 		const locallyOwned =
 			trackedProvider !== undefined &&
-			locallyRegisteredProviders.get(providerId.toLowerCase()) === trackedProvider;
+			locallyRegisteredProviders.get(key) === trackedProvider;
 		if (
 			ownership.available &&
 			ownership.provider &&
@@ -325,11 +336,9 @@ export function registerCompatGateways(
 			logWarn(
 				`Skipped unregister for ${providerId}: runtime registry is owned by another provider.`,
 			);
-			if (failures.length === 0) locallyRegisteredProviders.delete(providerId.toLowerCase());
 		} else if (ownership.available || locallyOwned) {
 			try {
 				pi.unregisterProvider(providerId);
-				if (failures.length === 0) locallyRegisteredProviders.delete(providerId.toLowerCase());
 			} catch (error) {
 				failures.push(`runtime unregister: ${errorText(error)}`);
 			}
@@ -339,21 +348,24 @@ export function registerCompatGateways(
 			);
 		}
 
-		// Keep a failed runtime provider in the local map so the next cleanup pass can
-		// retry shutdown/unregister instead of deleting persisted state around it.
-		if (trackedProvider && failures.length === 0 && providers.get(trackedProvider.id) === trackedProvider) {
-			providers.delete(trackedProvider.id);
+		// Keep a failed runtime provider in the retry maps instead of deleting
+		// persisted state around a cleanup that may still be incomplete.
+		if (trackedProvider && failures.length === 0) {
+			locallyRegisteredProviders.delete(key);
+			retiringProviders.delete(key);
 		}
 		return failures;
 	}
 
 	async function retirePreviousProvider(instanceId: string): Promise<void> {
+		const key = instanceId.toLowerCase();
 		const previousEntry = [...providers.entries()].find(
-			([id]) => id.toLowerCase() === instanceId.toLowerCase(),
+			([id]) => id.toLowerCase() === key,
 		);
-		if (!previousEntry) return;
+		const previousProvider =
+			previousEntry?.[1] ?? locallyRegisteredProviders.get(key) ?? retiringProviders.get(key);
+		if (!previousProvider) return;
 
-		const [, previousProvider] = previousEntry;
 		const failures = await retireProviderRuntime(previousProvider.id, previousProvider);
 		if (failures.length > 0) {
 			throw new Error(
@@ -877,8 +889,12 @@ export function registerCompatGateways(
 		stopAuthWatcher();
 		stopAuthCleanupPoll();
 		stopOrphanCleanupRetry();
+		const providersToShutdown = new Set([
+			...[...providers.values()],
+			...[...retiringProviders.values()],
+		]);
 		await Promise.allSettled([
-			...[...providers.values()].map((provider) => provider.shutdown()),
+			...[...providersToShutdown].map((provider) => provider.shutdown()),
 			...(orphanCleanup ? [orphanCleanup] : []),
 		]);
 	});
