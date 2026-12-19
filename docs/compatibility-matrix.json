@@ -1,0 +1,49 @@
+{
+  "schema": "pi-llmgates/compatibility-matrix/v1",
+  "declaredPeerRange": {
+    "@earendil-works/pi-ai": ">=0.81.0 <1.7.0",
+    "@earendil-works/pi-coding-agent": ">=0.81.0 <1.7.0"
+  },
+  "requiredCiVersions": [
+    "0.81.0",
+    "0.81.1",
+    "0.86.0",
+    "1.2.0",
+    "1.5.0",
+    "1.6.1"
+  ],
+  "latestCanary": "latest",
+  "runtimeCertifiedVersions": [
+    "0.81.0",
+    "0.81.1",
+    "0.84.3",
+    "0.86.0",
+    "1.2.0",
+    "1.5.0",
+    "1.6.1"
+  ],
+  "sourceCheckedVersions": [
+    "0.81.0",
+    "0.81.1",
+    "0.82.1",
+    "0.83.0",
+    "0.84.0",
+    "0.84.3",
+    "0.86.0",
+    "1.2.0",
+    "1.5.0",
+    "1.6.1"
+  ],
+  "featureGates": {
+    "nativeProvider": "runtime-certified only at the versions listed above; latest is canary",
+    "inferenceNetworkBudget": "degraded: the extension passes timeoutMs/maxRetries, but the declared adapter range has no public fetch hook for a uniform stream byte/idle/redirect wrapper",
+    "catalogHydration": "focused-tested with bounded cache-only readiness and timeout downgrade",
+    "inputHistoryBudget": "focused-tested with raw, per-entry, entry-count and total-byte bounds",
+    "pricingCrossProcessMerge": "focused-tested with locked read/merge/write semantics"
+  },
+  "notes": [
+    "runtimeCertifiedVersions describe recorded install/package smoke evidence, not every command or every upstream gateway",
+    "sourceCheckedVersions are not runtime certification",
+    "the peer range remains a declaration; required CI versions are the machine-enforced compatibility floor"
+  ]
+}

@@ -20,6 +20,7 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const assertScript = join(repoRoot, "scripts/lib/assert-tarball.sh");
 const recordScript = join(repoRoot, "scripts/gate-record-pass.sh");
 const receiptScript = join(repoRoot, "scripts/gate-receipt.mjs");
+const bumpScript = join(repoRoot, "scripts/validate-bump.mjs");
 // Snapshotted before any test runs: nothing here may create or destroy a real receipt.
 const gateReceiptExisted = existsSync(join(repoRoot, ".gate/pre-publish-pass.json"));
 
@@ -51,7 +52,10 @@ describe("assert-tarball.sh", () => {
 		try {
 			requiredPackageTree(dir);
 			const tgz = packTree(dir);
-			execFileSync("bash", [assertScript, tgz], { encoding: "utf8" });
+			execFileSync("bash", [assertScript, tgz], {
+				encoding: "utf8",
+				env: { ...process.env, DIST_MANIFEST: join(dir, "missing-manifest.json") },
+			});
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
@@ -103,6 +107,69 @@ describe("publish receipt tooling", () => {
 		expect(source).toContain('npm publish "$PUBLISH_TGZ"');
 		expect(source).toContain("gate-receipt.mjs final");
 		expect(source).not.toContain('npm publish --access public --ignore-scripts "$@"');
+	});
+});
+
+describe("validate-bump.mjs", () => {
+	function bumpSandbox(changelog: string): { root: string; base: string } {
+		const root = mkdtempSync(join(tmpdir(), "llg-bump-"));
+		mkdirSync(join(root, "scripts"), { recursive: true });
+		copyFileSync(bumpScript, join(root, "scripts/validate-bump.mjs"));
+		writeFileSync(join(root, "package.json"), JSON.stringify({ name: "fixture", version: "0.1.0" }) + "\n");
+		writeFileSync(join(root, "CHANGELOG.md"), changelog);
+		const git = (...args: string[]) =>
+			execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.com", ...args], {
+				cwd: root,
+				encoding: "utf8",
+			});
+		git("init", "-q");
+		git("add", ".");
+		git("commit", "-q", "-m", "base");
+		const base = git("rev-parse", "HEAD").trim();
+		writeFileSync(join(root, "package.json"), JSON.stringify({ name: "fixture", version: "0.1.1" }) + "\n");
+		return { root, base };
+	}
+
+	it("accepts an unreleased heading conversion without changing release notes", () => {
+		const { root, base } = bumpSandbox("# Changelog\n\n## [Unreleased]\n- keep\n");
+		try {
+			writeFileSync(
+				join(root, "CHANGELOG.md"),
+				"# Changelog\n\n## [0.1.1] — 2026-01-01\n- keep\n[0.1.1]: https://example.invalid/compare\n",
+			);
+			const git = (...args: string[]) =>
+				execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.com", ...args], {
+					cwd: root,
+					encoding: "utf8",
+				});
+			git("add", ".");
+			git("commit", "-q", "-m", "release");
+			execFileSync("node", [join(root, "scripts/validate-bump.mjs"), base], { cwd: root });
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("rejects deletion of existing release notes during a bump", () => {
+		const { root, base } = bumpSandbox("# Changelog\n\n## [Unreleased]\n- delete me\n");
+		try {
+			writeFileSync(
+				join(root, "CHANGELOG.md"),
+				"# Changelog\n\n## [0.1.1] — 2026-01-01\n[0.1.1]: https://example.invalid/compare\n",
+			);
+			const git = (...args: string[]) =>
+				execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.com", ...args], {
+					cwd: root,
+					encoding: "utf8",
+				});
+			git("add", ".");
+			git("commit", "-q", "-m", "release");
+			expect(() => execFileSync("node", [join(root, "scripts/validate-bump.mjs"), base], { cwd: root })).toThrow(
+				/must not delete/i,
+			);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 });
 

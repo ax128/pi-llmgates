@@ -30,6 +30,10 @@ export const INPUT_HISTORY_VERSION = 1;
 
 /** Same cap pi enforces in memory; a larger value would just be truncated there. */
 export const MAX_HISTORY_ENTRIES = 100;
+/** Raw-file budget checked before JSON parsing. */
+export const MAX_HISTORY_FILE_BYTES = 1 * 1024 * 1024;
+/** Valid history is still bounded below the raw-file budget. */
+export const MAX_HISTORY_TOTAL_BYTES = 800 * 1024;
 
 /**
  * Per-entry cap in UTF-8 bytes. An oversized entry is dropped whole rather than
@@ -53,6 +57,8 @@ export interface InputHistoryFile {
 	entries: string[];
 	/** Only meaningful for scope "global": the one-time disclosure was shown. */
 	noticeShown?: boolean;
+	/** The source was valid but exceeded an in-memory budget and was not rewritten. */
+	incomplete?: boolean;
 }
 
 function truncateToBytes(value: string, maxBytes: number): string {
@@ -96,12 +102,22 @@ export function inputHistoryFilePath(
 	return join(dir, `${encodeCwdSegment(resolve(cwd))}.json`);
 }
 
-function normalizeEntries(value: unknown): string[] | null {
+function normalizeEntries(value: unknown): { entries: string[]; incomplete: boolean } | null {
 	if (!Array.isArray(value)) return null;
+	const entries: string[] = [];
+	let totalBytes = 0;
+	let incomplete = false;
 	for (const entry of value) {
 		if (typeof entry !== "string") return null;
+		const bytes = Buffer.byteLength(entry, "utf8");
+		if (bytes > MAX_ENTRY_BYTES || entries.length >= MAX_HISTORY_ENTRIES || totalBytes + bytes > MAX_HISTORY_TOTAL_BYTES) {
+			incomplete = true;
+			continue;
+		}
+		entries.push(entry);
+		totalBytes += bytes;
 	}
-	return value as string[];
+	return { entries, incomplete };
 }
 
 /**
@@ -112,7 +128,9 @@ function normalizeEntries(value: unknown): string[] | null {
 export function readInputHistoryFile(path: string): InputHistoryFile | null {
 	let raw: string;
 	try {
+		if (statSync(path).size > MAX_HISTORY_FILE_BYTES) return null;
 		raw = readFileSync(path, "utf8");
+		if (Buffer.byteLength(raw, "utf8") > MAX_HISTORY_FILE_BYTES) return null;
 	} catch {
 		return null;
 	}
@@ -123,15 +141,16 @@ export function readInputHistoryFile(path: string): InputHistoryFile | null {
 		return null;
 	}
 	if (!isPlainObject(parsed)) return null;
-	const entries = normalizeEntries(parsed.entries);
-	if (entries === null) return null;
+	const normalized = normalizeEntries(parsed.entries);
+	if (normalized === null) return null;
 	return {
 		version: typeof parsed.version === "number" ? parsed.version : INPUT_HISTORY_VERSION,
 		scope: parsed.scope === "global" ? "global" : "cwd",
 		cwd: typeof parsed.cwd === "string" ? parsed.cwd : undefined,
 		updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : undefined,
-		entries,
+		entries: normalized.entries,
 		noticeShown: parsed.noticeShown === true,
+		...(normalized.incomplete ? { incomplete: true } : {}),
 	};
 }
 
@@ -199,7 +218,11 @@ export async function persistInputHistoryEntry(
 	const path = inputHistoryFilePath(agentDir, scope, cwd);
 	ensureDirMode(dirname(path), SECRET_DIR_MODE);
 	return withFileLock(path, () => {
+		const existed = existsSync(path);
 		const current = readInputHistoryFile(path);
+		// Never replace a malformed, oversized, or truncated user file merely because
+		// a new prompt arrived. /input-history clear is the explicit recovery path.
+		if (existed && (!current || current.incomplete)) return false;
 		const entries = current?.entries ?? [];
 		const merged = mergeHistoryEntry(entries, text);
 		const wasShown = current?.noticeShown === true;
@@ -233,6 +256,8 @@ export interface InputHistoryStat {
 	noticeShown: boolean;
 	/** True when the file exists but could not be parsed into entries. */
 	unreadable: boolean;
+	/** True when valid entries were reduced to the in-memory budgets. */
+	incomplete: boolean;
 }
 
 export function statInputHistory(
@@ -257,5 +282,6 @@ export function statInputHistory(
 		sizeBytes,
 		noticeShown: file?.noticeShown === true,
 		unreadable: exists && file === null,
+		incomplete: file?.incomplete === true,
 	};
 }

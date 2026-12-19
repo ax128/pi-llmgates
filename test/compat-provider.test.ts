@@ -10,6 +10,11 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { join } from "node:path";
 import { createCompatProvider } from "../extensions/compat/provider.js";
 import {
+	MAX_CATALOG_MODELS,
+	MAX_MODEL_ID_BYTES,
+	MAX_MODEL_NAME_BYTES,
+} from "../extensions/catalog.js";
+import {
 	readModelOverridesFile,
 	writeModelOverride,
 	writeModelOverrides,
@@ -155,6 +160,96 @@ describe("compat instance provider", () => {
 				generation: 0,
 				hasPending: false,
 			});
+		} finally {
+			cleanup();
+		}
+	});
+
+	it("resolves cache hydration without replacing a published catalog with an empty cache", async () => {
+		const { agentDir, cleanup } = withTempAgentDir();
+		try {
+			const provider = createCompatProvider({
+				agentDir,
+				instance: INSTANCE,
+				initialModels: [model("already-published")],
+			});
+			const hydration = provider.hydrationReady();
+			await provider.refreshModels!({
+				credential: credential("key", INSTANCE.baseUrl),
+				store: createMemoryStore(),
+				allowNetwork: false,
+			});
+			expect(await hydration).toEqual({ status: "ready" });
+			expect(provider.getModels().map((item) => item.id)).toEqual(["already-published"]);
+		} finally {
+			cleanup();
+		}
+	});
+
+	it("keeps successful cache hydration ready across session start", async () => {
+		const { agentDir, cleanup } = withTempAgentDir();
+		try {
+			const provider = createCompatProvider({ agentDir, instance: INSTANCE });
+			const store = createMemoryStore({ models: [model("cached-model")], checkedAt: 1 });
+			await provider.refreshModels!({
+				credential: credential("key", INSTANCE.baseUrl),
+				store,
+				allowNetwork: false,
+			});
+
+			provider.beginSession("start");
+			const hydration = await Promise.race([
+				provider.hydrationReady(),
+				new Promise<{ status: "timeout" }>((resolve) =>
+					setTimeout(() => resolve({ status: "timeout" }), 100),
+				),
+			]);
+			expect(hydration).toEqual({ status: "ready" });
+			expect(provider.getModels().map((entry) => entry.id)).toEqual(["cached-model"]);
+		} finally {
+			cleanup();
+		}
+	});
+
+	it("applies catalog bounds when restoring cached models", async () => {
+		const { agentDir, cleanup } = withTempAgentDir();
+		try {
+			const overlongId = "i".repeat(MAX_MODEL_ID_BYTES + 1);
+			const overlongName = "n".repeat(MAX_MODEL_NAME_BYTES + 1);
+			const cached = [
+				model("kept"),
+				{ ...model(overlongId), id: overlongId },
+				{ ...model("overlong-name"), name: overlongName },
+				...Array.from({ length: MAX_CATALOG_MODELS + 1 }, (_, index) => model(`cached-${index}`)),
+			];
+			const provider = createCompatProvider({ agentDir, instance: INSTANCE });
+			await provider.refreshModels!({
+				credential: credential("key", INSTANCE.baseUrl),
+				store: createMemoryStore({ models: cached, checkedAt: 1 }),
+				allowNetwork: false,
+			});
+
+			expect(provider.getModels()).toHaveLength(MAX_CATALOG_MODELS);
+			expect(provider.getModels().some((entry) => entry.id === overlongId)).toBe(false);
+			expect(provider.getModels().some((entry) => entry.name === overlongName)).toBe(false);
+		} finally {
+			cleanup();
+		}
+	});
+
+	it("reports cache read failure through the hydration barrier", async () => {
+		const { agentDir, cleanup } = withTempAgentDir();
+		try {
+			const provider = createCompatProvider({ agentDir, instance: INSTANCE });
+			const hydration = provider.hydrationReady();
+			const store = createMemoryStore();
+			store.read = async () => { throw new Error("cache unavailable"); };
+			await provider.refreshModels!({
+				credential: credential("key", INSTANCE.baseUrl),
+				store,
+				allowNetwork: false,
+			});
+			expect(await hydration).toMatchObject({ status: "unavailable", reason: "cache unavailable" });
 		} finally {
 			cleanup();
 		}

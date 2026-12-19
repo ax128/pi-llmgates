@@ -79,6 +79,7 @@ function fakeProviderFactory() {
 			beginSession: vi.fn(),
 			startInitialPricingSync: vi.fn(),
 			startBackgroundRefresh: vi.fn(async () => gate),
+			hydrationReady: vi.fn(async () => ({ status: "ready" }) as const),
 			refreshEndpointForeground: vi.fn(async () => ({ status: "not-ready" }) as const),
 			shutdown: vi.fn(async () => {}),
 			getInternalState: () => ({ providerId: options.instance.id, modelCount: 1, generation: 0, hasPending: false }),
@@ -97,9 +98,12 @@ function fakeProviderFactory() {
 	return { providers, createProvider, releaseById };
 }
 
-function createPi(options: { failProviderId?: string } = {}) {
+function createPi(
+	options: { failProviderId?: string; failUnregisterId?: string; withLookup?: boolean } = {},
+) {
 	const registered: Provider[] = [];
 	const unregistered: string[] = [];
+	let failUnregisterId = options.failUnregisterId;
 	const handlers = new Map<string, Array<(event: unknown) => unknown>>();
 	const pi = {
 		on(event: string, handler: (event: unknown) => unknown) {
@@ -114,16 +118,28 @@ function createPi(options: { failProviderId?: string } = {}) {
 			registered.push(provider);
 		},
 		unregisterProvider(id: string) {
+			if (id === failUnregisterId) throw new Error("runtime unregister exploded");
 			unregistered.push(id);
-			const index = registered.findIndex((provider) => provider.id === id);
-			if (index !== -1) registered.splice(index, 1);
+			for (let index = registered.length - 1; index >= 0; index -= 1) {
+				if (registered[index]?.id === id) registered.splice(index, 1);
+			}
 		},
+		...(options.withLookup === false
+			? {}
+			: {
+					getRegisteredNativeProvider(id: string) {
+						return registered.find((provider) => provider.id === id);
+					},
+				}),
 		registerCommand() {},
 	} as unknown as ExtensionAPI;
 	return {
 		pi,
 		registered,
 		unregistered,
+		setFailUnregister(id: string | undefined) {
+			failUnregisterId = id;
+		},
 		async emit(event: string, payload: unknown = {}) {
 			await Promise.all((handlers.get(event) ?? []).map((handler) => handler(payload)));
 		},
@@ -134,7 +150,7 @@ describe("compat lifecycle", () => {
 	it("rolls back earlier startup instances when a later runtime registration fails", () => {
 		const { agentDir, cleanup } = withTempAgentDir();
 		const fakes = fakeProviderFactory();
-		const pi = createPi({ failProviderId: "gateway-b" });
+		const pi = createPi({ failProviderId: "gateway-b", withLookup: false });
 		try {
 			seedStartup(agentDir);
 			expect(() => registerCompatGateways(pi.pi, agentDir, { createProvider: fakes.createProvider })).toThrow(
@@ -194,6 +210,54 @@ describe("compat lifecycle", () => {
 			);
 			expect(registration.providers.has(instance.id)).toBe(false);
 			expect(pi.unregistered).toEqual([instance.id]);
+		} finally {
+			cleanup();
+		}
+	});
+
+	it("retries logout cleanup after runtime unregister failure", async () => {
+		const { agentDir, cleanup } = withTempAgentDir();
+		const instance = INSTANCES[0]!;
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		const pi = createPi({ failUnregisterId: instance.id });
+		try {
+			seedStartup(agentDir, [instance]);
+			registerCompatGateways(pi.pi, agentDir);
+			await pi.emit("session_start", { reason: "start" });
+			await deleteProviderAuthEntry(agentDir, instance.id);
+
+			await vi.waitFor(
+				() => expect(warn).toHaveBeenCalledWith(expect.stringMatching(/provider cleanup.*runtime unregister/i)),
+				{ timeout: 5_000 },
+			);
+			expect(listInstances(agentDir)).toEqual([instance]);
+
+			pi.setFailUnregister(undefined);
+			await pi.emit("session_start", { reason: "retry" });
+			await vi.waitFor(() => expect(listInstances(agentDir)).toEqual([]), { timeout: 5_000 });
+			expect(pi.unregistered).toEqual([instance.id]);
+			expect(pi.registered.map((provider) => provider.id)).not.toContain(instance.id);
+		} finally {
+			warn.mockRestore();
+			cleanup();
+		}
+	});
+
+	it("does not unregister a foreign provider that replaced the local registry entry", async () => {
+		const { agentDir, cleanup } = withTempAgentDir();
+		const pi = createPi();
+		const instance = INSTANCES[0]!;
+		try {
+			seedStartup(agentDir, [instance]);
+			const registration = registerCompatGateways(pi.pi, agentDir);
+			const local = registration.providers.get(instance.id)!;
+			const index = pi.registered.findIndex((provider) => provider.id === instance.id);
+			const foreign = { ...local, name: "foreign-owner" } as Provider;
+			pi.registered[index] = foreign;
+			await pi.emit("session_start", { reason: "start" });
+			await deleteProviderAuthEntry(agentDir, instance.id);
+			await vi.waitFor(() => expect(listInstances(agentDir)).toEqual([]), { timeout: 5_000 });
+			expect(pi.unregistered).not.toContain(instance.id);
 		} finally {
 			cleanup();
 		}

@@ -347,6 +347,18 @@ describe("restoreLastModel", () => {
 	 * `defaultThinkingLevel`, which the scope's first model overwrote on its way
 	 * in, so "same model" says nothing about the level.
 	 */
+	it("does not guess a gateway model before hydration is ready", async () => {
+		const { deps, setModel, setThinkingLevel } = makeDeps({
+			awaitHydration: async () => ({ status: "timeout" as const, reason: "slow cache" }),
+		});
+		await expect(restoreLastModel("startup", deps)).resolves.toEqual({
+			model: "hydration-unavailable",
+			thinkingLevel: "skipped",
+		});
+		expect(setModel).not.toHaveBeenCalled();
+		expect(setThinkingLevel).not.toHaveBeenCalled();
+	});
+
 	it("restores the level even when the model is already the saved one", async () => {
 		const { deps, setModel, setThinkingLevel } = makeDeps({
 			getCurrentModel: () => model(SAVED.provider, SAVED.modelId),

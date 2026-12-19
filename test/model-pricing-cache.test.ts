@@ -676,6 +676,47 @@ describe("model-pricing-cache", () => {
 		]);
 	});
 
+	it("merges edits made while the upstream table is loading", async () => {
+		const agentDir = tempAgentDir("pricing-merge-latest-");
+		const path = join(agentDir, "llmgates/pricing.json");
+		writeFileSync(path, JSON.stringify({
+			_comment: "before",
+			updatedAt: 1,
+			rates: { retained: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1 } },
+			overrides: { manual: { input: 9, output: 9, cacheRead: 0.9, cacheWrite: 9 } },
+			customField: { keep: true },
+		}));
+		let release!: () => void;
+		const loading = new Promise<void>((resolve) => { release = resolve; });
+		const pending = syncModelPricingCache(
+			agentDir,
+			[{ id: "gpt-5.6-sol", provider_id: "openai", capability_tags: ["chat"] }],
+			{
+				now: () => 2_000_000,
+				loadLiteLLMTable: async () => {
+					await loading;
+					return MOCK_LITELLM;
+				},
+			},
+		);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		writeFileSync(path, JSON.stringify({
+			_comment: "edited during fetch",
+			updatedAt: 10,
+			rates: { changed: { input: 3, output: 4, cacheRead: 0.3, cacheWrite: 3 } },
+			overrides: { manual: { input: 8, output: 8, cacheRead: 0.8, cacheWrite: 8 } },
+			customField: { keep: "latest" },
+		}));
+		release();
+		await pending;
+		const persisted = readModelPricingFile(agentDir);
+		expect(persisted?._comment).toBe("edited during fetch");
+		expect(persisted?.rates.changed).toBeDefined();
+		expect(persisted?.rates["openai/gpt-5.6-sol"]).toMatchObject({ input: 5, output: 30 });
+		expect(persisted?.overrides?.manual?.input).toBe(8);
+		expect(persisted?.extra?.customField).toEqual({ keep: "latest" });
+	});
+
 	it("keeps cached rates when LiteLLM fetch fails", async () => {
 		const agentDir = tempAgentDir("pricing-fail-");
 		writeFileSync(

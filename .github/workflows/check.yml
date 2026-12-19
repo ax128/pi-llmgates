@@ -19,13 +19,8 @@ jobs:
       - run: npm ci
       - run: npm run check
 
-  compat:
+  artifact-smoke:
     runs-on: ubuntu-latest
-    continue-on-error: ${{ matrix.pi == 'latest' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        pi: ["1.6.1", "latest"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -33,6 +28,65 @@ jobs:
           node-version: "22.19"
           cache: npm
       - run: npm ci
-      - run: npm install --no-save "@earendil-works/pi-coding-agent@${{ matrix.pi }}" "@earendil-works/pi-ai@${{ matrix.pi }}"
+      - run: npm run compat:check
+      - run: npm run build
+      - id: pack
+        run: |
+          npm_pack_json="$RUNNER_TEMP/npm-pack.json"
+          npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP" > "$npm_pack_json"
+          filename="$(node -e 'const fs = require("fs"); console.log(JSON.parse(fs.readFileSync(process.argv[1], "utf8"))[0].filename)' "$npm_pack_json")"
+          echo "tgz=$RUNNER_TEMP/$filename" >> "$GITHUB_OUTPUT"
+      - run: bash ./scripts/lib/assert-tarball.sh "${{ steps.pack.outputs.tgz }}"
+      - id: unpack-smoke
+        run: |
+          smoke_dir="$RUNNER_TEMP/pi-llmgates-package-smoke"
+          rm -rf "$smoke_dir"
+          mkdir -p "$smoke_dir"
+          tar -xzf "${{ steps.pack.outputs.tgz }}" -C "$smoke_dir" --strip-components=1
+          (
+            cd "$smoke_dir"
+            npm install --omit=dev --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+            peer_root="$RUNNER_TEMP/pi-package-peers"
+            mkdir -p "$peer_root"
+            npm init --yes --prefix "$peer_root" >/dev/null
+            npm install --prefix "$peer_root" --ignore-scripts --no-audit --no-fund \
+              "@earendil-works/pi-coding-agent@0.81.1" \
+              "@earendil-works/pi-ai@0.81.1"
+            rm -rf node_modules/@earendil-works/pi-coding-agent node_modules/@earendil-works/pi-ai
+            mkdir -p node_modules/@earendil-works
+            ln -s "$peer_root/node_modules/@earendil-works/pi-coding-agent" node_modules/@earendil-works/pi-coding-agent
+            ln -s "$peer_root/node_modules/@earendil-works/pi-ai" node_modules/@earendil-works/pi-ai
+          )
+          echo "dir=$smoke_dir" >> "$GITHUB_OUTPUT"
+      - run: npm run package:smoke -- "${{ steps.unpack-smoke.outputs.dir }}"
+
+  compat:
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.pi == 'latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        pi: ["0.81.0", "0.81.1", "0.86.0", "1.2.0", "1.5.0", "1.6.1", "latest"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.19"
+          cache: npm
+      - run: npm ci
+      - name: Install selected pi peer packages in isolation
+        run: |
+          peer_root="$RUNNER_TEMP/pi-peers-${{ matrix.pi }}"
+          mkdir -p "$peer_root"
+          npm init --yes --prefix "$peer_root" >/dev/null
+          npm install --prefix "$peer_root" --ignore-scripts --no-audit --no-fund \
+            "@earendil-works/pi-coding-agent@${{ matrix.pi }}" \
+            "@earendil-works/pi-ai@${{ matrix.pi }}"
+          rm -rf node_modules/@earendil-works/pi-coding-agent node_modules/@earendil-works/pi-ai
+          ln -s "$peer_root/node_modules/@earendil-works/pi-coding-agent" node_modules/@earendil-works/pi-coding-agent
+          ln -s "$peer_root/node_modules/@earendil-works/pi-ai" node_modules/@earendil-works/pi-ai
+      - run: npm run compat:check
       - run: npm run typecheck:extensions
-      - run: npx vitest run
+      - run: npx vitest run test/compat-provider.test.ts test/compat-catalog.test.ts test/compat-lifecycle.test.ts test/last-model.test.ts test/http.test.ts
+      - if: ${{ matrix.pi == 'latest' && failure() }}
+        run: echo "latest compatibility canary failed; required matrix remains green, investigate the canary output above" >> "$GITHUB_STEP_SUMMARY"

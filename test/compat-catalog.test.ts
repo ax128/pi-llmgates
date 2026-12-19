@@ -4,6 +4,9 @@ import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
 import {
 	DEFAULT_CONTEXT_WINDOW,
 	DEFAULT_MAX_TOKENS,
+	MAX_CATALOG_MODELS,
+	MAX_MODEL_ID_BYTES,
+	MAX_MODEL_NAME_BYTES,
 	UNIVERSAL_THINKING_LEVEL_MAP,
 } from "../extensions/catalog.js";
 import {
@@ -654,21 +657,23 @@ describe("mapCompatModelsPayload", () => {
 
 
 	it("uses kimi-k3-specific compat when the model id indicates k3", () => {
+		const nativeReasoningEffort = (getBuiltinModel("moonshotai", "kimi-k3").compat as Record<string, unknown>)
+			.supportsReasoningEffort;
 		expect(moonshotKimiOpenAICompat("kimi-k3")).toMatchObject({
 			supportsDeveloperRole: false,
-			supportsReasoningEffort: true,
+			supportsReasoningEffort: nativeReasoningEffort,
 			deferredToolsMode: "kimi",
 			supportsMidConvoSystemMessages: true,
 			supportsMidConvoToolAdditions: true,
 		});
 		expect(moonshotKimiOpenAICompat("k3")).toMatchObject({
 			supportsDeveloperRole: false,
-			supportsReasoningEffort: true,
+			supportsReasoningEffort: nativeReasoningEffort,
 			deferredToolsMode: "kimi",
 		});
 		expect(moonshotKimiOpenAICompat("kimi3")).toMatchObject({
 			supportsDeveloperRole: false,
-			supportsReasoningEffort: true,
+			supportsReasoningEffort: nativeReasoningEffort,
 			deferredToolsMode: "kimi",
 		});
 		expect(moonshotKimiOpenAICompat("kimi-k2.7-code-highspeed")).toMatchObject({
@@ -795,6 +800,34 @@ describe("mapCompatModelsPayload member-level tolerance", () => {
 				OPTIONS,
 			),
 		).toThrow(/none of the 2 member/i);
+	});
+
+	it("drops over-budget model fields and preserves good members", () => {
+		const { models, stats } = mapCompatModelsPayload(
+			[
+				{ id: "x".repeat(MAX_MODEL_ID_BYTES + 1) },
+				{ id: "long-name", name: "x".repeat(MAX_MODEL_NAME_BYTES + 1) },
+				{ id: "good" },
+			],
+			OPTIONS,
+		);
+		expect(models.map((model) => model.id)).toEqual(["good"]);
+		expect(stats).toMatchObject({ overlongId: 1, overlongName: 1 });
+	});
+
+	it("rejects a catalog made entirely of over-budget members", () => {
+		expect(() => mapCompatModelsPayload([{ id: "x".repeat(MAX_MODEL_ID_BYTES + 1) }], OPTIONS)).toThrow(
+			/none of the 1 member/i,
+		);
+	});
+
+	it("caps the selectable catalog at the model budget", () => {
+		const { models, stats } = mapCompatModelsPayload(
+			Array.from({ length: MAX_CATALOG_MODELS + 1 }, (_, index) => ({ id: `model-${index}` })),
+			OPTIONS,
+		);
+		expect(models).toHaveLength(MAX_CATALOG_MODELS);
+		expect(stats.modelLimit).toBe(1);
 	});
 
 	it("treats duplicates as routine, not as damage", () => {
