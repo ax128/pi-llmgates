@@ -187,6 +187,8 @@ export function registerCompatGateways(
 	options: RegisterCompatGatewaysOptions = {},
 ): CompatGatewayRegistration {
 	const providers = new Map<string, CompatProvider>();
+	/** Providers successfully registered by this runtime, used when Pi has no ownership lookup. */
+	const locallyRegisteredProviders = new Map<string, CompatProvider>();
 	const idTransactions = new Map<string, Promise<void>>();
 	const reservedProviderIds = [...(options.reservedProviderIds ?? [])];
 	const watchImpl = options.watchImpl ?? watch;
@@ -277,6 +279,7 @@ export function registerCompatGateways(
 		}
 		try {
 			pi.registerProvider(provider);
+			locallyRegisteredProviders.set(provider.id.toLowerCase(), provider);
 		} catch (error) {
 			logWarn(
 				`Failed to re-register ${provider.id}: ${error instanceof Error ? error.message : String(error)}`,
@@ -310,19 +313,22 @@ export function registerCompatGateways(
 			failures.push(`provider shutdown: ${errorText(error)}`);
 		}
 		const ownership = registeredProviderLookup(previousProvider.id);
-		if (!ownership.available) {
+		const locallyOwned =
+			locallyRegisteredProviders.get(previousProvider.id.toLowerCase()) === previousProvider;
+		if (ownership.available && ownership.provider && ownership.provider !== previousProvider) {
 			logWarn(
-				`Skipped unregister for ${previousProvider.id}: runtime ownership cannot be queried safely; the local provider was shut down but an unknown registry entry was left untouched.`,
+				`Skipped unregister for ${previousProvider.id}: runtime registry is owned by another provider.`,
 			);
-		} else if (ownership.provider === previousProvider) {
+		} else if (ownership.available || locallyOwned) {
 			try {
 				pi.unregisterProvider(previousProvider.id);
+				locallyRegisteredProviders.delete(previousProvider.id.toLowerCase());
 			} catch (error) {
 				failures.push(`runtime unregister: ${errorText(error)}`);
 			}
-		} else if (ownership.provider) {
+		} else {
 			logWarn(
-				`Skipped unregister for ${previousProvider.id}: runtime registry is owned by another provider.`,
+				`Skipped unregister for ${previousProvider.id}: runtime ownership cannot be queried safely and this runtime did not register the provider.`,
 			);
 		}
 		if (failures.length > 0) {
@@ -580,9 +586,15 @@ export function registerCompatGateways(
 				providers.delete(provider.id);
 			}
 			const ownership = registeredProviderLookup(provider.id);
-			if (ownership.available && ownership.provider === provider) {
+			const locallyOwned =
+				locallyRegisteredProviders.get(provider.id.toLowerCase()) === provider;
+			if (
+				(ownership.available && ownership.provider === provider) ||
+				(!ownership.available && locallyOwned)
+			) {
 				try {
 					pi.unregisterProvider(provider.id);
+					locallyRegisteredProviders.delete(provider.id.toLowerCase());
 				} catch (error) {
 					logWarn(
 						`Failed to unregister ${provider.id} during startup rollback: ${errorText(error)}`,
@@ -590,7 +602,7 @@ export function registerCompatGateways(
 				}
 			} else if (!ownership.available) {
 				logWarn(
-					`Skipped startup rollback unregister for ${provider.id}: runtime ownership cannot be queried safely.`,
+					`Skipped startup rollback unregister for ${provider.id}: runtime ownership cannot be queried safely and this runtime did not register the provider.`,
 				);
 			}
 			void provider.shutdown().catch((error) => {
@@ -670,6 +682,7 @@ export function registerCompatGateways(
 					throw new Error(`Provider ID "${instance.id}" is owned by another runtime provider`);
 				}
 				pi.registerProvider(provider);
+				locallyRegisteredProviders.set(provider.id.toLowerCase(), provider);
 			} catch (error) {
 				if (providers.get(instance.id) === provider)
 					providers.delete(instance.id);
@@ -784,19 +797,23 @@ export function registerCompatGateways(
 					}
 				}
 				const ownership = registeredProviderLookup(instance.id);
-				if (!ownership.available) {
+				const locallyOwned =
+					provider !== undefined &&
+					locallyRegisteredProviders.get(instance.id.toLowerCase()) === provider;
+				if (ownership.available && ownership.provider && ownership.provider !== provider) {
 					logWarn(
-						`Skipped unregister for ${instance.id}: runtime ownership cannot be queried safely; persisted credentials and registry cleanup will continue, but an unknown runtime provider was left untouched.`,
+						`Skipped unregister for ${instance.id}: runtime registry is owned by another provider.`,
 					);
-				} else if (ownership.provider === provider) {
+				} else if (ownership.available || locallyOwned) {
 					try {
 						pi.unregisterProvider(instance.id);
+						locallyRegisteredProviders.delete(instance.id.toLowerCase());
 					} catch (error) {
 						failures.push(`runtime unregister: ${errorText(error)}`);
 					}
-				} else if (ownership.provider) {
+				} else {
 					logWarn(
-						`Skipped unregister for ${instance.id}: runtime registry is owned by another provider.`,
+						`Skipped unregister for ${instance.id}: runtime ownership cannot be queried safely and this runtime did not register the provider.`,
 					);
 				}
 				try {
@@ -882,6 +899,7 @@ export function registerCompatGateways(
 		}
 		try {
 			pi.registerProvider(provider);
+			locallyRegisteredProviders.set(provider.id.toLowerCase(), provider);
 			startupRegistered.push(provider);
 		} catch (error) {
 			providers.delete(instance.id);

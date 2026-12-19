@@ -98,7 +98,7 @@ function fakeProviderFactory() {
 	return { providers, createProvider, releaseById };
 }
 
-function createPi(options: { failProviderId?: string } = {}) {
+function createPi(options: { failProviderId?: string; withLookup?: boolean } = {}) {
 	const registered: Provider[] = [];
 	const unregistered: string[] = [];
 	const handlers = new Map<string, Array<(event: unknown) => unknown>>();
@@ -119,9 +119,13 @@ function createPi(options: { failProviderId?: string } = {}) {
 			const index = registered.findIndex((provider) => provider.id === id);
 			if (index !== -1) registered.splice(index, 1);
 		},
-		getRegisteredNativeProvider(id: string) {
-			return registered.find((provider) => provider.id === id);
-		},
+		...(options.withLookup === false
+			? {}
+			: {
+					getRegisteredNativeProvider(id: string) {
+						return registered.find((provider) => provider.id === id);
+					},
+				}),
 		registerCommand() {},
 	} as unknown as ExtensionAPI;
 	return {
@@ -138,7 +142,7 @@ describe("compat lifecycle", () => {
 	it("rolls back earlier startup instances when a later runtime registration fails", () => {
 		const { agentDir, cleanup } = withTempAgentDir();
 		const fakes = fakeProviderFactory();
-		const pi = createPi({ failProviderId: "gateway-b" });
+		const pi = createPi({ failProviderId: "gateway-b", withLookup: false });
 		try {
 			seedStartup(agentDir);
 			expect(() => registerCompatGateways(pi.pi, agentDir, { createProvider: fakes.createProvider })).toThrow(

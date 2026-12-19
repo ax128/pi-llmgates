@@ -32,9 +32,24 @@ jobs:
       - run: npm run build
       - run: npm install --no-save --package-lock=false "@earendil-works/pi-coding-agent@0.81.1" "@earendil-works/pi-ai@0.81.1"
       - id: pack
-        run: echo "tgz=$(npm pack --ignore-scripts --pack-destination \"$RUNNER_TEMP\" | tail -n 1)" >> "$GITHUB_OUTPUT"
+        run: |
+          filename="$(npm pack --ignore-scripts --pack-destination \"$RUNNER_TEMP\" | tail -n 1)"
+          echo "tgz=$RUNNER_TEMP/$filename" >> "$GITHUB_OUTPUT"
       - run: bash ./scripts/assert-tarball.sh "${{ steps.pack.outputs.tgz }}"
-      - run: npm run package:smoke -- "${{ steps.pack.outputs.tgz }}"
+      - id: unpack-smoke
+        run: |
+          smoke_dir="$RUNNER_TEMP/pi-llmgates-package-smoke"
+          rm -rf "$smoke_dir"
+          mkdir -p "$smoke_dir"
+          tar -xzf "${{ steps.pack.outputs.tgz }}" -C "$smoke_dir" --strip-components=1
+          (
+            cd "$smoke_dir"
+            npm install --omit=dev --ignore-scripts --no-audit --no-fund \
+              "@earendil-works/pi-coding-agent@0.81.1" \
+              "@earendil-works/pi-ai@0.81.1"
+          )
+          echo "dir=$smoke_dir" >> "$GITHUB_OUTPUT"
+      - run: npm run package:smoke -- "${{ steps.unpack-smoke.outputs.dir }}"
 
   compat:
     runs-on: ubuntu-latest

@@ -78,16 +78,33 @@ for (const path of ["README.md", "README.en.md", "docs/npm-package.md"]) {
 	}
 }
 
-if (changed.includes("CHANGELOG.md")) {
+if (!changed.includes("CHANGELOG.md")) {
+	throw new Error("CHANGELOG.md must contain the new version heading");
+}
+
+{
 	const diff = git("diff", "--unified=0", base, head, "--", "CHANGELOG.md");
-	const additions = diff
-		.split("\n")
-		.filter((line) => line.startsWith("+") && !line.startsWith("+++"));
-	const allowedAddition = (line) =>
-		(line.startsWith("+##") && line.includes(newVersion)) ||
-		(line.startsWith("+[") && line.includes(newVersion) && line.includes("]:"));
-	if (additions.length === 0 || additions.some((line) => !allowedAddition(line))) {
-		throw new Error("CHANGELOG.md bump changes may only add the new version heading or its link");
+	const lines = diff.split("\n");
+	const additions = lines.filter((line) => line.startsWith("+") && !line.startsWith("+++"));
+	const removals = lines.filter((line) => line.startsWith("-") && !line.startsWith("---"));
+	const versionPattern = newVersion.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const allowedAddition = new RegExp(
+		`^\\+## \\[${versionPattern}\\] — \\d{4}-\\d{2}-\\d{2}$`,
+	);
+	const allowedLink = new RegExp(`^\\+\\[${versionPattern}\\]:\\s+\\S+$`);
+	const allowedUnreleasedRemoval = /^-## \[Unreleased\](?: — \d{4}-\d{2}-\d{2})?$/;
+	if (removals.some((line) => !allowedUnreleasedRemoval.test(line))) {
+		throw new Error("CHANGELOG.md bump must not delete or rewrite existing release notes");
+	}
+	if (
+		additions.length === 0 ||
+		additions.some((line) => !allowedAddition.test(line) && !allowedLink.test(line)) ||
+		additions.filter((line) => allowedAddition.test(line)).length !== 1 ||
+		additions.filter((line) => allowedLink.test(line)).length !== 1
+	) {
+		throw new Error(
+			"CHANGELOG.md bump may only add one new version heading and its link",
+		);
 	}
 }
 
