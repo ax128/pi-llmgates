@@ -1,4 +1,5 @@
 import type { Api, Model, OpenAICompletionsCompat } from "@earendil-works/pi-ai";
+import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
 import {
 	applyUniversalThinkingLevelMapToModel,
 	buildInputModalities,
@@ -172,6 +173,7 @@ type KimiK3OpenAICompat = OpenAICompletionsCompat & {
 /** Align with pi-ai moonshotai provider metadata for openai-completions. */
 export function moonshotKimiOpenAICompat(modelId: string): OpenAICompletionsCompat {
 	if (isMoonshotKimiK3Model(modelId)) {
+		const nativeCompat = getBuiltinModel("moonshotai", "kimi-k3").compat;
 		const compat: KimiK3OpenAICompat = {
 			supportsStore: false,
 			supportsDeveloperRole: false,
@@ -183,6 +185,7 @@ export function moonshotKimiOpenAICompat(modelId: string): OpenAICompletionsComp
 			deferredToolsMode: "kimi",
 			supportsMidConvoSystemMessages: true,
 			supportsMidConvoToolAdditions: true,
+			...nativeCompat,
 		};
 		return compat;
 	}

@@ -52,7 +52,10 @@ describe("assert-tarball.sh", () => {
 		try {
 			requiredPackageTree(dir);
 			const tgz = packTree(dir);
-			execFileSync("bash", [assertScript, tgz], { encoding: "utf8" });
+			execFileSync("bash", [assertScript, tgz], {
+				encoding: "utf8",
+				env: { ...process.env, DIST_MANIFEST: join(dir, "missing-manifest.json") },
+			});
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

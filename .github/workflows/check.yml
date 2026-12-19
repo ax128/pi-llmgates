@@ -32,7 +32,9 @@ jobs:
       - run: npm run build
       - id: pack
         run: |
-          filename="$(npm pack --ignore-scripts --pack-destination \"$RUNNER_TEMP\" | tail -n 1)"
+          npm_pack_json="$RUNNER_TEMP/npm-pack.json"
+          npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP" > "$npm_pack_json"
+          filename="$(node -e 'const fs = require("fs"); console.log(JSON.parse(fs.readFileSync(process.argv[1], "utf8"))[0].filename)' "$npm_pack_json")"
           echo "tgz=$RUNNER_TEMP/$filename" >> "$GITHUB_OUTPUT"
       - run: bash ./scripts/assert-tarball.sh "${{ steps.pack.outputs.tgz }}"
       - id: unpack-smoke
