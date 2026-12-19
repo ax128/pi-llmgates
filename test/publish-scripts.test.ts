@@ -68,6 +68,33 @@ describe("assert-tarball.sh", () => {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("rejects same-path dist content that differs from the emitted manifest", () => {
+		const dir = mkdtempSync(join(tmpdir(), "llg-tgz-manifest-"));
+		try {
+			requiredPackageTree(dir);
+			const expectedFiles = ["index.js", "tps.js"].map((path) => {
+				const content = readFileSync(join(dir, "package/dist", path));
+				return {
+					path,
+					bytes: content.byteLength,
+					sha256: createHash("sha256").update(content).digest("hex"),
+				};
+			});
+			const manifest = join(dir, "dist-manifest.json");
+			writeFileSync(
+				manifest,
+				JSON.stringify({ schema: "pi-llmgates/dist-manifest/v1", files: expectedFiles }),
+			);
+			writeFileSync(join(dir, "package/dist/index.js"), "tampered\\n");
+			const tgz = packTree(dir);
+			expect(() => execFileSync("node", [join(repoRoot, "scripts/assert-tarball.mjs"), tgz, manifest])).toThrow(
+				/mismatch for package\/dist\/index\.js/,
+			);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("publish receipt tooling", () => {
